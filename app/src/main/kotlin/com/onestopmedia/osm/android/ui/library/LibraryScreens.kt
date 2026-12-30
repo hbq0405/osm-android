@@ -1,0 +1,455 @@
+package com.onestopmedia.osm.android.ui.library
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.onestopmedia.osm.android.state.OsmAppState
+import com.onestopmedia.osm.core.model.LibraryFacets
+import com.onestopmedia.osm.core.model.LibraryFilter
+import com.onestopmedia.osm.core.model.MediaItem
+import com.onestopmedia.osm.core.network.PlaybackAddressResolver
+import com.onestopmedia.osm.designsystem.*
+import kotlinx.coroutines.launch
+
+@Composable
+fun LibraryHubScreen(
+    appState: OsmAppState,
+    onOpenLibrary: (MediaItem) -> Unit,
+    onOpenFavorites: () -> Unit,
+    onOpenPhotos: (MediaItem) -> Unit,
+    onOpenMusic: (MediaItem) -> Unit,
+) {
+    val ui by appState.uiState.collectAsState()
+    val session = ui.session ?: return
+    val accent = LocalOsmTheme.current.accent
+
+    var views by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
+    var photoCounts by remember { mutableStateOf<Map<String, Int>>(emptyMap()) }
+    var loading by remember { mutableStateOf(true) }
+
+    LaunchedEffect(session.id, ui.homeRefreshRevision) {
+        loading = true
+        views = runCatching { session.api.fetchLibraryViews() }.getOrDefault(emptyList())
+        photoCounts = runCatching { session.api.fetchPhotoLibraryCounts() }.getOrDefault(emptyMap())
+        loading = false
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize().statusBarsPadding(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 128.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        item {
+            Text(
+                "媒体库",
+                style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
+                color = OsmTokens.TextPrimary,
+            )
+        }
+        item {
+            OsmGlassSurface(
+                modifier = Modifier.fillMaxWidth().clickable(onClick = onOpenFavorites),
+                cornerRadius = 18.dp,
+                tint = OsmTokens.Crimson,
+            ) {
+                Row(modifier = Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Rounded.Favorite, contentDescription = null, tint = OsmTokens.Crimson)
+                    Spacer(Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("我的收藏", color = OsmTokens.TextPrimary, fontWeight = FontWeight.SemiBold)
+                        Text("电影、剧集、音乐与单集收藏汇总", color = OsmTokens.TextSecondary, style = MaterialTheme.typography.labelSmall)
+                    }
+                    Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = OsmTokens.TextSecondary)
+                }
+            }
+        }
+        if (loading) {
+            items(4) { OsmShimmerBox(modifier = Modifier.fillMaxWidth().height(72.dp), cornerRadius = 16.dp) }
+        } else {
+            items(views, key = { it.id }) { lib ->
+                val ct = lib.collectionType?.lowercase().orEmpty()
+                val icon = when (ct) {
+                    "movies" -> Icons.Rounded.Movie
+                    "tvshows" -> Icons.Rounded.Tv
+                    "music" -> Icons.Rounded.LibraryMusic
+                    "photos", "homevideos" -> Icons.Rounded.PhotoLibrary
+                    else -> Icons.Rounded.Folder
+                }
+                val photoCount = photoCounts[lib.id]
+                OsmGlassSurface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            when (ct) {
+                                "music" -> onOpenMusic(lib)
+                                "photos", "homevideos" -> onOpenPhotos(lib)
+                                else -> onOpenLibrary(lib)
+                            }
+                        },
+                    cornerRadius = 18.dp,
+                ) {
+                    Row(modifier = Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(icon, contentDescription = null, tint = accent, modifier = Modifier.size(26.dp))
+                        Spacer(Modifier.width(14.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(lib.name, color = OsmTokens.TextPrimary, style = MaterialTheme.typography.titleMedium)
+                            val meta = buildList {
+                                if (ct.isNotBlank()) add(ct.uppercase())
+                                if (photoCount != null) add("$photoCount 张照片")
+                                else if ((lib.recursiveItemCount ?: 0) > 0) add("${lib.recursiveItemCount} 项")
+                            }.joinToString(" · ")
+                            if (meta.isNotBlank()) {
+                                Text(meta, color = OsmTokens.TextSecondary, style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                        Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = OsmTokens.TextSecondary)
+                    }
+                }
+            }
+        }
+    }
+}
+
+private enum class LibraryBrowseTab(val label: String) {
+    All("全部"),
+    Folders("文件夹"),
+    Collections("合集"),
+}
+
+@Composable
+fun LibraryBrowserScreen(
+    appState: OsmAppState,
+    libraryId: String?,
+    libraryTitle: String,
+    favoritesOnly: Boolean = false,
+    onBack: () -> Unit,
+    onOpenItem: (MediaItem) -> Unit,
+) {
+    val ui by appState.uiState.collectAsState()
+    val session = ui.session ?: return
+    val accent = LocalOsmTheme.current.accent
+    val scope = rememberCoroutineScope()
+
+    var tab by remember { mutableStateOf(LibraryBrowseTab.All) }
+    var currentFolderId by remember { mutableStateOf<String?>(null) }
+    val folderStack = remember { mutableStateListOf<Pair<String?, String>>() }
+    val savedSort = remember(libraryId, session.scope) {
+        appState.prefsStore.librarySort(session.scope, libraryId ?: "favorites")
+    }
+    var sortBy by remember { mutableStateOf(savedSort.first) }
+    var sortOrder by remember { mutableStateOf(savedSort.second) }
+    var filter by remember { mutableStateOf(LibraryFilter()) }
+    var facets by remember { mutableStateOf(LibraryFacets()) }
+    var showFilterSheet by remember { mutableStateOf(false) }
+
+    var items by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
+    var totalCount by remember { mutableIntStateOf(0) }
+    var loading by remember { mutableStateOf(true) }
+    var loadingMore by remember { mutableStateOf(false) }
+
+    suspend fun loadPage(startIndex: Int, reset: Boolean) {
+        if (reset) loading = true else loadingMore = true
+        runCatching {
+            val page = when {
+                favoritesOnly -> session.api.fetchFavoriteItems(startIndex, 40)
+                tab == LibraryBrowseTab.Folders && !libraryId.isNullOrBlank() ->
+                    session.api.fetchLibraryFolders(libraryId, currentFolderId, sortBy, sortOrder, startIndex, 60)
+                tab == LibraryBrowseTab.Collections && !libraryId.isNullOrBlank() ->
+                    session.api.fetchCollections(libraryId, startIndex, 60)
+                else -> session.api.fetchLibraryItems(
+                    parentId = libraryId,
+                    sortBy = sortBy,
+                    sortOrder = sortOrder,
+                    filter = filter,
+                    startIndex = startIndex,
+                    limit = 40,
+                )
+            }
+            totalCount = page.totalRecordCount
+            items = if (reset) page.items else (items + page.items).distinctBy { it.id }
+        }
+        loading = false
+        loadingMore = false
+    }
+
+    LaunchedEffect(libraryId, tab, currentFolderId, sortBy, sortOrder, filter, ui.userStateRevision) {
+        loadPage(0, reset = true)
+    }
+
+    LaunchedEffect(libraryId) {
+        if (!libraryId.isNullOrBlank() && !favoritesOnly) {
+            val f = runCatching { session.api.fetchLibraryFacets(libraryId) }.getOrDefault(LibraryFacets())
+            val years = runCatching { session.api.fetchLibraryYears(libraryId) }.getOrDefault(f.years)
+            facets = f.copy(years = years.ifEmpty { f.years })
+        }
+    }
+
+    Column(modifier = Modifier.fillMaxSize().statusBarsPadding()) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            IconButton(
+                onClick = {
+                    if (folderStack.isNotEmpty()) {
+                        currentFolderId = folderStack.removeAt(folderStack.lastIndex).first
+                    } else {
+                        onBack()
+                    }
+                },
+            ) {
+                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回", tint = OsmTokens.TextPrimary)
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    folderStack.lastOrNull()?.second ?: libraryTitle,
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                    color = OsmTokens.TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text("共 $totalCount 项", style = MaterialTheme.typography.labelSmall, color = OsmTokens.TextSecondary)
+            }
+            if (!favoritesOnly) {
+                IconButton(onClick = { showFilterSheet = true }) {
+                    Icon(
+                        Icons.Rounded.Tune,
+                        contentDescription = "筛选与排序",
+                        tint = if (filter.isActive) accent else OsmTokens.TextSecondary,
+                    )
+                }
+                if (session.user.isAdministrator && !libraryId.isNullOrBlank()) {
+                    IconButton(
+                        onClick = {
+                            scope.launch {
+                                runCatching { session.api.scanLibrary(libraryId) }
+                                    .onSuccess { appState.showNotice("已触发媒体库扫描") }
+                                    .onFailure { appState.showNotice(it.message ?: "扫描失败") }
+                            }
+                        },
+                    ) {
+                        Icon(Icons.Rounded.Refresh, contentDescription = "扫描媒体库", tint = OsmTokens.TextSecondary)
+                    }
+                }
+            }
+        }
+
+        if (!favoritesOnly && !libraryId.isNullOrBlank()) {
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                items(LibraryBrowseTab.entries) { candidate ->
+                    FilterChip(
+                        selected = tab == candidate,
+                        onClick = {
+                            tab = candidate
+                            currentFolderId = null
+                            folderStack.clear()
+                        },
+                        label = { Text(candidate.label) },
+                    )
+                }
+            }
+        }
+
+        if (loading) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(color = accent)
+            }
+        } else if (items.isEmpty()) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Text("暂无内容", color = OsmTokens.TextSecondary)
+            }
+        } else {
+            LazyVerticalGrid(
+                columns = GridCells.Adaptive(minSize = 112.dp),
+                contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 128.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                itemsIndexed(items, key = { _, it -> it.id }) { idx, item ->
+                    if (idx >= items.lastIndex - 6 && items.size < totalCount && !loadingMore) {
+                        LaunchedEffect(items.size) { loadPage(items.size, reset = false) }
+                    }
+                    val poster = PlaybackAddressResolver.itemImageUrl(
+                        item,
+                        session.resolvedEndpoint,
+                        session.accessToken,
+                        maxWidth = 380,
+                    )
+                    OsmPosterCard(
+                        item = item,
+                        imageUrl = poster,
+                        scope = session.scope,
+                        width = 124.dp,
+                        onClick = {
+                            if (tab == LibraryBrowseTab.Folders && item.isFolder) {
+                                folderStack.add(currentFolderId to item.name)
+                                currentFolderId = item.id
+                            } else {
+                                onOpenItem(item)
+                            }
+                        },
+                    )
+                }
+            }
+        }
+    }
+
+    if (showFilterSheet) {
+        LibraryFilterSheet(
+            facets = facets,
+            filter = filter,
+            sortBy = sortBy,
+            sortOrder = sortOrder,
+            onApply = { newFilter, newSortBy, newSortOrder ->
+                filter = newFilter
+                sortBy = newSortBy
+                sortOrder = newSortOrder
+                appState.prefsStore.setLibrarySort(session.scope, libraryId ?: "favorites", newSortBy, newSortOrder)
+                showFilterSheet = false
+            },
+            onDismiss = { showFilterSheet = false },
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun LibraryFilterSheet(
+    facets: LibraryFacets,
+    filter: LibraryFilter,
+    sortBy: String,
+    sortOrder: String,
+    onApply: (LibraryFilter, String, String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var status by remember { mutableStateOf(filter.status) }
+    var genres by remember { mutableStateOf(filter.genres) }
+    var years by remember { mutableStateOf(filter.years) }
+    var networks by remember { mutableStateOf(filter.networks) }
+    var companies by remember { mutableStateOf(filter.companies) }
+    var selSortBy by remember { mutableStateOf(sortBy) }
+    var selSortOrder by remember { mutableStateOf(sortOrder) }
+
+    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = OsmTokens.Surface) {
+        LazyColumn(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            contentPadding = PaddingValues(bottom = 28.dp),
+        ) {
+            item {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("筛选与排序", style = MaterialTheme.typography.titleMedium, color = OsmTokens.TextPrimary, modifier = Modifier.weight(1f))
+                    TextButton(onClick = {
+                        status = ""; genres = emptySet(); years = emptySet(); networks = emptySet(); companies = emptySet()
+                    }) { Text("重置") }
+                }
+            }
+            item {
+                Text("排序方式", style = MaterialTheme.typography.labelLarge, color = OsmTokens.TextSecondary)
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    val options = listOf(
+                        "DateCreated" to "入库时间",
+                        "PremiereDate" to "发行日期",
+                        "CommunityRating" to "评分",
+                        "SortName" to "名称",
+                    )
+                    items(options) { (key, label) ->
+                        FilterChip(selected = selSortBy == key, onClick = { selSortBy = key }, label = { Text(label) })
+                    }
+                    item {
+                        FilterChip(
+                            selected = selSortOrder == "Ascending",
+                            onClick = { selSortOrder = if (selSortOrder == "Ascending") "Descending" else "Ascending" },
+                            label = { Text(if (selSortOrder == "Ascending") "升序 ↑" else "降序 ↓") },
+                        )
+                    }
+                }
+            }
+            item {
+                Text("观看状态", style = MaterialTheme.typography.labelLarge, color = OsmTokens.TextSecondary)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf("" to "全部", "IsUnplayed" to "未看", "IsPlayed" to "已看", "IsFavorite" to "收藏").forEach { (k, l) ->
+                        FilterChip(selected = status == k, onClick = { status = k }, label = { Text(l) })
+                    }
+                }
+            }
+            if (facets.genres.isNotEmpty()) {
+                item {
+                    FacetChipRow("类型", facets.genres, genres) { genres = it }
+                }
+            }
+            if (facets.years.isNotEmpty()) {
+                item {
+                    FacetChipRow("年份", facets.years.take(25), years) { years = it }
+                }
+            }
+            if (facets.networks.isNotEmpty()) {
+                item {
+                    FacetChipRow("播出平台", facets.networks.take(20), networks) { networks = it }
+                }
+            }
+            val companyOptions = (facets.companies + facets.studios).distinct()
+            if (companyOptions.isNotEmpty()) {
+                item {
+                    FacetChipRow("出品公司", companyOptions.take(20), companies) { companies = it }
+                }
+            }
+            item {
+                Button(
+                    onClick = {
+                        onApply(
+                            LibraryFilter(status = status, genres = genres, years = years, networks = networks, companies = companies),
+                            selSortBy,
+                            selSortOrder,
+                        )
+                    },
+                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                    shape = RoundedCornerShape(14.dp),
+                ) {
+                    Text("应用筛选", fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FacetChipRow(
+    title: String,
+    options: List<String>,
+    selected: Set<String>,
+    onChange: (Set<String>) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(title, style = MaterialTheme.typography.labelLarge, color = OsmTokens.TextSecondary)
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(options) { opt ->
+                val isSel = opt in selected
+                FilterChip(
+                    selected = isSel,
+                    onClick = { onChange(if (isSel) selected - opt else selected + opt) },
+                    label = { Text(opt) },
+                )
+            }
+        }
+    }
+}

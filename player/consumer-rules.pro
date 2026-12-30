@@ -1,0 +1,6 @@
+-keep class xyz.etkn.tv.BlurayNative { *; }
+-keep class xyz.etkn.tv.BlurayNative$Track { *; }
+-keep class xyz.etkn.tv.BlurayInput { *; }
+-keep class io.github.anilbeesetti.nextlib.media3ext.ffdecoder.** { *; }
+-keep class io.github.peerless2012.ass.** { *; }
+-keep class androidx.media3.** { *; }

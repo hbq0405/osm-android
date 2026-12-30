@@ -1,0 +1,30 @@
+# Gradle / Android build artifacts
+.gradle/
+build/
+**/build/
+local.properties
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+
+# IDE / OS
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+
+# Signing keys & local secrets
+*.jks
+*.keystore
+signing.properties
+.private/
+
+# Lint / temp outputs
+lint-results*.html
+lint-results*.xml
+*.log

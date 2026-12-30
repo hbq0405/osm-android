@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- HTTPS is enforced by default in app logic; cleartext allowed only when user explicitly opts in for trusted LAN HTTP. -->
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

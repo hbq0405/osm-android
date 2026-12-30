@@ -1,0 +1,3 @@
+-keepattributes *Annotation*, Signature, InnerClasses, EnclosingMethod
+-keep class com.onestopmedia.osm.core.model.** { *; }
+-keep class kotlinx.serialization.** { *; }
