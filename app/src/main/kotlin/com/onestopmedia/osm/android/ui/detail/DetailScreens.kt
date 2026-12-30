@@ -1,11 +1,14 @@
 package com.onestopmedia.osm.android.ui.detail
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -25,8 +28,15 @@ import com.onestopmedia.osm.android.state.OsmAppState
 import com.onestopmedia.osm.core.model.*
 import com.onestopmedia.osm.core.network.PlaybackAddressResolver
 import com.onestopmedia.osm.designsystem.*
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+
+private val TrackPillShape = RoundedCornerShape(999.dp)
+private val DetailBackdropScrim = Brush.verticalGradient(
+    listOf(Color.Black.copy(alpha = 0.35f), Color.Transparent, OsmTokens.Canvas),
+)
 
 @Composable
 fun MediaDetailScreen(
@@ -41,59 +51,82 @@ fun MediaDetailScreen(
     val accent = LocalOsmTheme.current.accent
     val scope = rememberCoroutineScope()
 
-    var item by remember { mutableStateOf<MediaItem?>(null) }
-    var seasons by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
-    var selectedSeasonId by remember { mutableStateOf<String?>(null) }
-    var episodes by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
-    var similar by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
-    var selectedSourceId by remember { mutableStateOf<String?>(null) }
-    var selectedAudioIndex by remember { mutableStateOf<Int?>(null) }
-    var selectedSubtitleIndex by remember { mutableStateOf<Int?>(null) }
-    var loading by remember { mutableStateOf(true) }
+    var item by remember(itemId) { mutableStateOf<MediaItem?>(null) }
+    var seasons by remember(itemId) { mutableStateOf<List<MediaItem>>(emptyList()) }
+    var selectedSeasonId by remember(itemId) { mutableStateOf<String?>(null) }
+    var episodes by remember(itemId) { mutableStateOf<List<MediaItem>>(emptyList()) }
+    var similar by remember(itemId) { mutableStateOf<List<MediaItem>>(emptyList()) }
+    var selectedSourceId by remember(itemId) { mutableStateOf<String?>(null) }
+    var pickedAudioIndex by remember(itemId) { mutableStateOf<Int?>(null) }
+    var pickedSubtitleSelection by remember(itemId) { mutableStateOf<SubtitleSelection?>(null) }
+    var defaultAudioIndex by remember(itemId) { mutableStateOf<Int?>(null) }
+    var defaultSubtitleSelection by remember(itemId) { mutableStateOf<SubtitleSelection?>(null) }
+    var isAudioLocked by remember(itemId) { mutableStateOf(false) }
+    var prefRefreshTick by remember(itemId) { mutableIntStateOf(0) }
+    var loading by remember(itemId) { mutableStateOf(true) }
     var showRefreshDialog by remember { mutableStateOf(false) }
     var showDeleteDialog by remember { mutableStateOf(false) }
     var showAdminMenu by remember { mutableStateOf(false) }
 
-    LaunchedEffect(itemId, ui.userStateRevision) {
-        loading = true
+    LaunchedEffect(itemId, session.id, ui.userStateRevision) {
+        if (item == null) loading = true
         val fetched = runCatching { session.api.fetchItemDetail(itemId) }.getOrNull()
         item = fetched
         if (fetched != null) {
-            val firstSource = fetched.mediaSources?.firstOrNull()
-            selectedSourceId = selectedSourceId ?: firstSource?.id
-            if (firstSource != null) {
-                val seasonKey = fetched.seasonId ?: fetched.seriesId
-                val locked = seasonKey?.let { appState.prefsStore.seasonAudioLock(session.scope, it) }
-                selectedAudioIndex = TrackPreselector.selectAudioStreamIndex(
-                    firstSource,
-                    locked,
-                    ui.preferences?.playback?.effectiveAudioPriority.orEmpty(),
-                )
-                selectedSubtitleIndex = TrackPreselector.selectSubtitleStreamIndex(
-                    firstSource,
-                    ui.preferences?.playback?.effectiveSubtitlePriority.orEmpty(),
-                )
-            }
-            if (fetched.type.equals("Series", ignoreCase = true)) {
-                val sList = runCatching { session.api.fetchSeasons(fetched.id) }.getOrDefault(emptyList())
-                seasons = sList
-                val initialSeason = selectedSeasonId ?: sList.firstOrNull()?.id
-                selectedSeasonId = initialSeason
-                if (initialSeason != null) {
-                    episodes = runCatching { session.api.fetchEpisodes(fetched.id, initialSeason).items }.getOrDefault(emptyList())
+            selectedSourceId = selectedSourceId?.takeIf { sid ->
+                fetched.mediaSources?.any { it.id == sid } == true
+            } ?: fetched.mediaSources?.firstOrNull()?.id
+
+            coroutineScope {
+                val seasonsJob: kotlinx.coroutines.Deferred<List<MediaItem>>? = if (fetched.type.equals("Series", ignoreCase = true)) {
+                    async { runCatching { session.api.fetchSeasons(fetched.id) }.getOrDefault(emptyList()) }
+                } else {
+                    null
                 }
+                val similarJob = async { runCatching { session.api.fetchSimilarItems(fetched.id, 12) }.getOrDefault(emptyList()) }
+
+                if (seasonsJob != null) {
+                    val sList = seasonsJob.await()
+                    seasons = sList
+                    if (selectedSeasonId == null || sList.none { it.id == selectedSeasonId }) {
+                        selectedSeasonId = sList.firstOrNull()?.id
+                    }
+                }
+                similar = similarJob.await()
             }
-            similar = runCatching { session.api.fetchSimilarItems(fetched.id, 12) }.getOrDefault(emptyList())
         }
         loading = false
     }
 
-    LaunchedEffect(selectedSeasonId) {
+    LaunchedEffect(item?.id, selectedSeasonId, ui.userStateRevision) {
         val current = item ?: return@LaunchedEffect
         val sid = selectedSeasonId ?: return@LaunchedEffect
         if (current.type.equals("Series", ignoreCase = true)) {
             episodes = runCatching { session.api.fetchEpisodes(current.id, sid).items }.getOrDefault(emptyList())
         }
+    }
+
+    val activeSourceForEffect = item?.let { d ->
+        d.mediaSources?.firstOrNull { it.id == selectedSourceId } ?: d.mediaSources?.firstOrNull()
+    }
+
+    LaunchedEffect(activeSourceForEffect?.id, item?.id, ui.userStateRevision, ui.preferences, prefRefreshTick) {
+        val detailItem = item ?: return@LaunchedEffect
+        val src = activeSourceForEffect ?: return@LaunchedEffect
+        val seasonKey = detailItem.seasonId ?: detailItem.seriesId
+        val lockedOrdinal = seasonKey?.let { appState.prefsStore.seasonAudioLock(session.scope, it) }
+        isAudioLocked = lockedOrdinal != null
+        defaultAudioIndex = TrackPreselector.selectAudioStreamIndex(
+            source = src,
+            lockedAudioOrdinal = lockedOrdinal,
+            audioLangPriority = ui.preferences?.playback?.effectiveAudioPriority.orEmpty(),
+        )
+        val titleId = detailItem.seriesId ?: detailItem.id
+        val savedChoice = appState.prefsStore.subtitleChoice(session.scope, titleId)
+        defaultSubtitleSelection = src.initialSubtitle(
+            choice = savedChoice,
+            subtitlePriority = ui.preferences?.playback?.effectiveSubtitlePriority.orEmpty(),
+        )
     }
 
     if (loading || item == null) {
@@ -109,6 +142,8 @@ fun MediaDetailScreen(
 
     val detail = item!!
     val activeSource = detail.mediaSources?.firstOrNull { it.id == selectedSourceId } ?: detail.mediaSources?.firstOrNull()
+    val effectiveAudioIndex = pickedAudioIndex ?: defaultAudioIndex
+    val effectiveSubtitleSelection = pickedSubtitleSelection ?: defaultSubtitleSelection
     val isFav = detail.userData?.isFavorite == true
     val isPlayed = detail.userData?.played == true
 
@@ -120,28 +155,32 @@ fun MediaDetailScreen(
         // Backdrop Hero
         item {
             Box(modifier = Modifier.fillMaxWidth().height(280.dp)) {
-                val backdrop = PlaybackAddressResolver.itemImageUrl(
-                    detail,
-                    session.resolvedEndpoint,
-                    session.accessToken,
-                    imageType = "Backdrop",
-                    maxWidth = 1080,
-                )
+                val backdrop = remember(detail.id, session.resolvedEndpoint, session.accessToken) {
+                    PlaybackAddressResolver.itemImageUrl(
+                        detail,
+                        session.resolvedEndpoint,
+                        session.accessToken,
+                        imageType = "Backdrop",
+                        maxWidth = 960,
+                    ) ?: PlaybackAddressResolver.itemImageUrl(
+                        detail,
+                        session.resolvedEndpoint,
+                        session.accessToken,
+                        imageType = "Primary",
+                        maxWidth = 720,
+                    )
+                }
                 OsmRemoteImage(
                     url = backdrop,
                     scope = session.scope,
                     contentDescription = detail.name,
                     modifier = Modifier.fillMaxSize(),
-                    maxSizePx = 1080,
+                    maxSizePx = 960,
                 )
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(
-                            Brush.verticalGradient(
-                                listOf(Color.Black.copy(alpha = 0.35f), Color.Transparent, OsmTokens.Canvas),
-                            ),
-                        ),
+                        .background(DetailBackdropScrim),
                 )
                 Row(
                     modifier = Modifier
@@ -225,9 +264,10 @@ fun MediaDetailScreen(
                             }
                             appState.openVideoPlayer(
                                 itemId = targetId,
-                                preferredSourceId = selectedSourceId,
-                                preselectedAudioIndex = selectedAudioIndex,
-                                preselectedSubtitleIndex = selectedSubtitleIndex,
+                                preferredSourceId = activeSource?.id ?: selectedSourceId,
+                                preselectedAudioIndex = effectiveAudioIndex,
+                                preselectedSubtitleIndex = (effectiveSubtitleSelection as? SubtitleSelection.Stream)?.index,
+                                preselectedSubtitleSelection = effectiveSubtitleSelection,
                             )
                         }
                     },
@@ -280,54 +320,230 @@ fun MediaDetailScreen(
             }
         }
 
-        // Multi-version & Pre-play Track Selection
-        if (!detail.mediaSources.isNullOrEmpty()) {
-            item {
-                OsmGlassSurface(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp), cornerRadius = 18.dp) {
-                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        if (detail.mediaSources!!.size > 1) {
-                            Text("版本切换", style = MaterialTheme.typography.labelLarge, color = OsmTokens.TextSecondary)
-                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                items(detail.mediaSources!!, key = { it.id }) { src ->
-                                    FilterChip(
-                                        selected = src.id == activeSource?.id,
-                                        onClick = { selectedSourceId = src.id },
-                                        label = {
-                                            val label = src.name ?: src.container?.uppercase() ?: src.id
-                                            Text(if (src.isBlurayIso) "ISO · $label" else label, maxLines = 1)
+        // Compact Version / Audio / Subtitle Dropdown Capsules (1:1 with osm-ios OSMTrackPreselection)
+        if (!detail.mediaSources.isNullOrEmpty() && activeSource != null) {
+            val sources = detail.mediaSources!!
+            val audioStreams = activeSource.audioStreams
+            val subtitleStreams = activeSource.subtitleStreams
+            val translationPlan = activeSource.subtitleTranslation?.takeIf { it.key.isNotBlank() }
+            val hasVersionMenu = sources.size > 1
+            val hasAudioMenu = audioStreams.isNotEmpty()
+            val hasSubtitleMenu = subtitleStreams.isNotEmpty() || translationPlan != null
+
+            if (hasVersionMenu || hasAudioMenu || hasSubtitleMenu) {
+                item(key = "track_preselection") {
+                    var showVersionMenu by remember(activeSource.id) { mutableStateOf(false) }
+                    var showAudioMenu by remember(activeSource.id) { mutableStateOf(false) }
+                    var showSubtitleMenu by remember(activeSource.id) { mutableStateOf(false) }
+
+                    val seasonKey = detail.seasonId ?: detail.seriesId
+                    val titleId = detail.seriesId ?: detail.id
+
+                    val versionLabel = remember(activeSource) {
+                        val raw = activeSource.name?.takeIf { it.isNotBlank() }
+                            ?: activeSource.container?.uppercase()
+                            ?: activeSource.id
+                        if (activeSource.isBlurayIso) "ISO · $raw" else raw
+                    }
+                    val audioLabel = audioStreams.firstOrNull { it.index == effectiveAudioIndex }?.formattedLabel ?: "自动"
+                    val subtitleLabel = when (effectiveSubtitleSelection) {
+                        SubtitleSelection.Off -> "关闭"
+                        SubtitleSelection.Translation -> translationPlan?.displayLabel ?: "自动"
+                        is SubtitleSelection.Stream -> subtitleStreams.firstOrNull { it.index == effectiveSubtitleSelection.index }?.formattedLabel ?: "自动"
+                        null -> "自动"
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (hasVersionMenu) {
+                            Box {
+                                TrackDropdownCapsule(
+                                    title = "版本",
+                                    value = versionLabel,
+                                    onClick = { showVersionMenu = true },
+                                )
+                                DropdownMenu(
+                                    expanded = showVersionMenu,
+                                    onDismissRequest = { showVersionMenu = false },
+                                    containerColor = OsmTokens.SurfaceRaised,
+                                ) {
+                                    sources.forEach { src ->
+                                        val srcName = src.name?.takeIf { it.isNotBlank() } ?: src.container?.uppercase() ?: src.id
+                                        val label = if (src.isBlurayIso) "ISO · $srcName" else srcName
+                                        val selected = src.id == activeSource.id
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text(
+                                                    label,
+                                                    color = if (selected) accent else OsmTokens.TextPrimary,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            },
+                                            trailingIcon = if (selected) {
+                                                { Icon(Icons.Rounded.Check, contentDescription = null, tint = accent, modifier = Modifier.size(18.dp)) }
+                                            } else null,
+                                            onClick = {
+                                                showVersionMenu = false
+                                                if (src.id != activeSource.id) {
+                                                    selectedSourceId = src.id
+                                                    pickedAudioIndex = null
+                                                    pickedSubtitleSelection = null
+                                                }
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        if (hasAudioMenu) {
+                            Box {
+                                TrackDropdownCapsule(
+                                    title = "音轨",
+                                    value = audioLabel,
+                                    onClick = { showAudioMenu = true },
+                                )
+                                DropdownMenu(
+                                    expanded = showAudioMenu,
+                                    onDismissRequest = { showAudioMenu = false },
+                                    containerColor = OsmTokens.SurfaceRaised,
+                                ) {
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                if (isAudioLocked) "自动选择，解除本季锁定" else "自动选择",
+                                                color = OsmTokens.TextPrimary,
+                                            )
+                                        },
+                                        onClick = {
+                                            showAudioMenu = false
+                                            pickedAudioIndex = null
+                                            if (!seasonKey.isNullOrBlank()) {
+                                                appState.prefsStore.setSeasonAudioLock(session.scope, seasonKey, null)
+                                            }
+                                            prefRefreshTick++
                                         },
                                     )
+                                    audioStreams.forEach { stream ->
+                                        val selected = effectiveAudioIndex == stream.index
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text(
+                                                    stream.formattedLabel,
+                                                    color = if (selected) accent else OsmTokens.TextPrimary,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            },
+                                            trailingIcon = if (selected) {
+                                                { Icon(Icons.Rounded.Check, contentDescription = null, tint = accent, modifier = Modifier.size(18.dp)) }
+                                            } else null,
+                                            onClick = {
+                                                showAudioMenu = false
+                                                pickedAudioIndex = stream.index
+                                                if (!seasonKey.isNullOrBlank()) {
+                                                    val ordinal = TrackPreselector.audioOrdinalForIndex(activeSource, stream.index)
+                                                    appState.prefsStore.setSeasonAudioLock(session.scope, seasonKey, ordinal)
+                                                }
+                                                prefRefreshTick++
+                                            },
+                                        )
+                                    }
                                 }
                             }
                         }
-                        activeSource?.audioStreams?.takeIf { it.isNotEmpty() }?.let { audios ->
-                            Text("音轨预选", style = MaterialTheme.typography.labelLarge, color = OsmTokens.TextSecondary)
-                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                items(audios, key = { it.index }) { stream ->
-                                    FilterChip(
-                                        selected = selectedAudioIndex == stream.index,
-                                        onClick = { selectedAudioIndex = stream.index },
-                                        label = { Text(stream.formattedLabel, maxLines = 1) },
+
+                        if (hasSubtitleMenu) {
+                            Box {
+                                TrackDropdownCapsule(
+                                    title = "字幕",
+                                    value = subtitleLabel,
+                                    onClick = { showSubtitleMenu = true },
+                                )
+                                DropdownMenu(
+                                    expanded = showSubtitleMenu,
+                                    onDismissRequest = { showSubtitleMenu = false },
+                                    containerColor = OsmTokens.SurfaceRaised,
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text("自动选择", color = OsmTokens.TextPrimary) },
+                                        onClick = {
+                                            showSubtitleMenu = false
+                                            pickedSubtitleSelection = null
+                                            appState.prefsStore.setSubtitleChoice(session.scope, titleId, null)
+                                            prefRefreshTick++
+                                        },
                                     )
-                                }
-                            }
-                        }
-                        activeSource?.subtitleStreams?.takeIf { it.isNotEmpty() }?.let { subs ->
-                            Text("字幕预选", style = MaterialTheme.typography.labelLarge, color = OsmTokens.TextSecondary)
-                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                item {
-                                    FilterChip(
-                                        selected = selectedSubtitleIndex == null,
-                                        onClick = { selectedSubtitleIndex = null },
-                                        label = { Text("关闭") },
+                                    val isOff = effectiveSubtitleSelection == SubtitleSelection.Off
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text("关闭字幕", color = if (isOff) accent else OsmTokens.TextPrimary)
+                                        },
+                                        trailingIcon = if (isOff) {
+                                            { Icon(Icons.Rounded.Check, contentDescription = null, tint = accent, modifier = Modifier.size(18.dp)) }
+                                        } else null,
+                                        onClick = {
+                                            showSubtitleMenu = false
+                                            pickedSubtitleSelection = SubtitleSelection.Off
+                                            appState.prefsStore.setSubtitleChoice(session.scope, titleId, SubtitleChoice.Off)
+                                            prefRefreshTick++
+                                        },
                                     )
-                                }
-                                items(subs, key = { it.index }) { stream ->
-                                    FilterChip(
-                                        selected = selectedSubtitleIndex == stream.index,
-                                        onClick = { selectedSubtitleIndex = stream.index },
-                                        label = { Text(stream.formattedLabel, maxLines = 1) },
-                                    )
+                                    if (translationPlan != null) {
+                                        val isTrans = effectiveSubtitleSelection == SubtitleSelection.Translation
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text(
+                                                    translationPlan.displayLabel,
+                                                    color = if (isTrans) accent else OsmTokens.TextPrimary,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            },
+                                            trailingIcon = if (isTrans) {
+                                                { Icon(Icons.Rounded.Check, contentDescription = null, tint = accent, modifier = Modifier.size(18.dp)) }
+                                            } else null,
+                                            onClick = {
+                                                showSubtitleMenu = false
+                                                pickedSubtitleSelection = SubtitleSelection.Translation
+                                                appState.prefsStore.setSubtitleChoice(session.scope, titleId, SubtitleChoice.Translation)
+                                                prefRefreshTick++
+                                            },
+                                        )
+                                    }
+                                    subtitleStreams.forEach { stream ->
+                                        val selected = effectiveSubtitleSelection == SubtitleSelection.Stream(stream.index)
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text(
+                                                    stream.formattedLabel,
+                                                    color = if (selected) accent else OsmTokens.TextPrimary,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            },
+                                            trailingIcon = if (selected) {
+                                                { Icon(Icons.Rounded.Check, contentDescription = null, tint = accent, modifier = Modifier.size(18.dp)) }
+                                            } else null,
+                                            onClick = {
+                                                showSubtitleMenu = false
+                                                pickedSubtitleSelection = SubtitleSelection.Stream(stream.index)
+                                                appState.prefsStore.setSubtitleChoice(
+                                                    session.scope,
+                                                    titleId,
+                                                    SubtitleChoice.Track(language = stream.language, label = stream.formattedLabel),
+                                                )
+                                                prefRefreshTick++
+                                            },
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -613,5 +829,38 @@ fun PersonDetailScreen(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun TrackDropdownCapsule(
+    title: String,
+    value: String,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .clip(TrackPillShape)
+            .background(Color.White.copy(alpha = 0.08f), TrackPillShape)
+            .border(0.8.dp, OsmTokens.Hairline, TrackPillShape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Text(
+            text = "$title · $value",
+            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+            color = OsmTokens.TextPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.widthIn(max = 220.dp),
+        )
+        Icon(
+            imageVector = Icons.Rounded.KeyboardArrowDown,
+            contentDescription = null,
+            tint = OsmTokens.TextSecondary,
+            modifier = Modifier.size(16.dp),
+        )
     }
 }

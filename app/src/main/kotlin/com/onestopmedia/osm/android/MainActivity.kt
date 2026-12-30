@@ -37,6 +37,7 @@ import com.onestopmedia.osm.android.ui.discover.DiscoverScreen
 import com.onestopmedia.osm.android.ui.discover.GlobalSearchSheet
 import com.onestopmedia.osm.android.ui.home.HomeScreen
 import com.onestopmedia.osm.android.ui.library.LibraryBrowserScreen
+import com.onestopmedia.osm.android.ui.library.LibraryGroupScreen
 import com.onestopmedia.osm.android.ui.library.LibraryHubScreen
 import com.onestopmedia.osm.android.ui.library.PhotosLibraryScreen
 import com.onestopmedia.osm.android.ui.music.MusicLibraryScreen
@@ -44,6 +45,7 @@ import com.onestopmedia.osm.android.ui.music.MusicMiniPlayerBar
 import com.onestopmedia.osm.android.ui.music.MusicNowPlayingSheet
 import com.onestopmedia.osm.android.ui.player.FullScreenPlayerScreen
 import com.onestopmedia.osm.android.ui.webbridge.AdminWebBridgeScreen
+import com.onestopmedia.osm.core.network.OsmApiClient
 import com.onestopmedia.osm.designsystem.*
 import com.onestopmedia.osm.player.OsmPipController
 import com.onestopmedia.osm.player.OsmPlayerSession
@@ -215,8 +217,12 @@ private fun OsmMainShell(
                             onOpenLibrary = { lib ->
                                 navController.navigate("library_browse/${encodeArg(lib.id)}/${encodeArg(lib.name)}/false")
                             },
+                            onOpenLibraryGroup = { lib ->
+                                navController.navigate("library_group/${encodeArg(lib.id)}/${encodeArg(lib.name)}")
+                            },
                             onOpenPhotos = { lib ->
-                                navController.navigate("photos/${lib.id.toIntOrNull() ?: -1}/${encodeArg(lib.name)}")
+                                val numId = OsmApiClient.numericLibraryId(lib.id) ?: -1
+                                navController.navigate("photos/$numId/${encodeArg(lib.name)}")
                             },
                             onOpenMusic = { lib ->
                                 navController.navigate("music/${encodeArg(lib.id)}/${encodeArg(lib.name)}")
@@ -229,11 +235,44 @@ private fun OsmMainShell(
                             onOpenLibrary = { lib ->
                                 navController.navigate("library_browse/${encodeArg(lib.id)}/${encodeArg(lib.name)}/false")
                             },
+                            onOpenLibraryGroup = { lib ->
+                                navController.navigate("library_group/${encodeArg(lib.id)}/${encodeArg(lib.name)}")
+                            },
                             onOpenFavorites = {
                                 navController.navigate("library_browse/favorites/${encodeArg("我的收藏")}/true")
                             },
                             onOpenPhotos = { lib ->
-                                navController.navigate("photos/${lib.id.toIntOrNull() ?: -1}/${encodeArg(lib.name)}")
+                                val numId = OsmApiClient.numericLibraryId(lib.id) ?: -1
+                                navController.navigate("photos/$numId/${encodeArg(lib.name)}")
+                            },
+                            onOpenMusic = { lib ->
+                                navController.navigate("music/${encodeArg(lib.id)}/${encodeArg(lib.name)}")
+                            },
+                        )
+                    }
+                    composable(
+                        route = "library_group/{groupId}/{title}",
+                        arguments = listOf(
+                            navArgument("groupId") { type = NavType.StringType },
+                            navArgument("title") { type = NavType.StringType },
+                        ),
+                    ) { entry ->
+                        val groupId = decodeArg(entry.arguments?.getString("groupId").orEmpty())
+                        val title = decodeArg(entry.arguments?.getString("title").orEmpty())
+                        LibraryGroupScreen(
+                            appState = appState,
+                            groupId = groupId,
+                            groupTitle = title,
+                            onBack = { navController.popBackStack() },
+                            onOpenLibrary = { lib ->
+                                navController.navigate("library_browse/${encodeArg(lib.id)}/${encodeArg(lib.name)}/false")
+                            },
+                            onOpenLibraryGroup = { lib ->
+                                navController.navigate("library_group/${encodeArg(lib.id)}/${encodeArg(lib.name)}")
+                            },
+                            onOpenPhotos = { lib ->
+                                val numId = OsmApiClient.numericLibraryId(lib.id) ?: -1
+                                navController.navigate("photos/$numId/${encodeArg(lib.name)}")
                             },
                             onOpenMusic = { lib ->
                                 navController.navigate("music/${encodeArg(lib.id)}/${encodeArg(lib.name)}")

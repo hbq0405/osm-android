@@ -1,10 +1,13 @@
 package com.onestopmedia.osm.player
 
+import android.graphics.Color
 import android.net.Uri
 import androidx.annotation.OptIn
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.HttpDataSource
+import androidx.media3.ui.CaptionStyleCompat
+import androidx.media3.ui.SubtitleView
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.IOException
@@ -74,5 +77,21 @@ class OsmPlayerUnitTests {
         assertTrue(OsmAudioTrackResolver.needsServerFlacFallback("dsf", "dsd_lsbf"))
         assertFalse(OsmAudioTrackResolver.needsServerFlacFallback("flac", "flac"))
         assertFalse(OsmAudioTrackResolver.needsServerFlacFallback("mp3", "mp3"))
+    }
+
+    @Test
+    fun subtitleStyleHelper_createsTransparentOutlinedCaptionStyleAndConfiguresSubtitleView() {
+        val style = OsmSubtitleStyleHelper.createTransparentCaptionStyle()
+        assertEquals(Color.WHITE, style.foregroundColor)
+        assertEquals(Color.TRANSPARENT, style.backgroundColor)
+        assertEquals(Color.TRANSPARENT, style.windowColor)
+        assertEquals(CaptionStyleCompat.EDGE_TYPE_OUTLINE, style.edgeType)
+        assertEquals(OsmSubtitleStyleHelper.EDGE_OUTLINE_COLOR, style.edgeColor)
+
+        val mockView = org.mockito.Mockito.mock(SubtitleView::class.java)
+        OsmSubtitleStyleHelper.applyTransparentStyle(mockView, sizePercent = 120)
+        org.mockito.Mockito.verify(mockView).setStyle(org.mockito.ArgumentMatchers.any(CaptionStyleCompat::class.java))
+        org.mockito.Mockito.verify(mockView, org.mockito.Mockito.atLeastOnce()).setApplyEmbeddedStyles(false)
+        org.mockito.Mockito.verify(mockView, org.mockito.Mockito.atLeastOnce()).setApplyEmbeddedFontSizes(false)
     }
 }

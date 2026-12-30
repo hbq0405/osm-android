@@ -10,12 +10,14 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlin.math.pow
@@ -122,6 +124,27 @@ fun OsmAmbientBackdrop(
 ) {
     val cfg = LocalOsmTheme.current
     val base = if (cfg.pureBlack) OsmTokens.CanvasPureBlack else OsmTokens.Canvas
+    val topGlow = remember(cfg.accent) {
+        Brush.radialGradient(
+            colors = listOf(
+                cfg.accent.copy(alpha = 0.22f),
+                cfg.accent.copy(alpha = 0.06f),
+                Color.Transparent,
+            ),
+            center = Offset(980f, 120f),
+            radius = 900f,
+        )
+    }
+    val bottomGlow = remember {
+        Brush.radialGradient(
+            colors = listOf(
+                OsmTokens.EmeraldDeep.copy(alpha = 0.16f),
+                Color.Transparent,
+            ),
+            center = Offset(120f, 1800f),
+            radius = 860f,
+        )
+    }
     Box(
         modifier = modifier
             .fillMaxSize()
@@ -129,27 +152,8 @@ fun OsmAmbientBackdrop(
             .then(
                 if (!cfg.pureBlack) {
                     Modifier
-                        .background(
-                            Brush.radialGradient(
-                                colors = listOf(
-                                    cfg.accent.copy(alpha = 0.22f),
-                                    cfg.accent.copy(alpha = 0.06f),
-                                    Color.Transparent,
-                                ),
-                                center = Offset(980f, 120f),
-                                radius = 900f,
-                            ),
-                        )
-                        .background(
-                            Brush.radialGradient(
-                                colors = listOf(
-                                    OsmTokens.EmeraldDeep.copy(alpha = 0.16f),
-                                    Color.Transparent,
-                                ),
-                                center = Offset(120f, 1800f),
-                                radius = 860f,
-                            ),
-                        )
+                        .background(topGlow)
+                        .background(bottomGlow)
                 } else {
                     Modifier
                 },
@@ -167,20 +171,16 @@ fun OsmGlassSurface(
     content: @Composable BoxScope.() -> Unit,
 ) {
     val cfg = LocalOsmTheme.current
-    val shape = RoundedCornerShape(cornerRadius)
-    val baseFill = if (cfg.pureBlack) OsmTokens.GlassFillPureBlack else OsmTokens.GlassFill
+    val shape = remember(cornerRadius) { RoundedCornerShape(cornerRadius) }
+    val fill = remember(cfg.pureBlack, tint) {
+        val baseFill = if (cfg.pureBlack) OsmTokens.GlassFillPureBlack else OsmTokens.GlassFill
+        if (tint != null) tint.copy(alpha = 0.13f).compositeOver(baseFill) else baseFill
+    }
     val borderColor = if (strongBorder) cfg.accent.copy(alpha = 0.42f) else OsmTokens.Hairline
     Box(
         modifier = modifier
             .clip(shape)
-            .background(baseFill)
-            .then(
-                if (tint != null) {
-                    Modifier.background(tint.copy(alpha = 0.13f))
-                } else {
-                    Modifier
-                },
-            )
+            .background(fill, shape)
             .border(width = 1.dp, color = borderColor, shape = shape),
         content = content,
     )

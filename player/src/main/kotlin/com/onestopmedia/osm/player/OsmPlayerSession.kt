@@ -87,7 +87,7 @@ class OsmPlayerSession(
         if (view != null && ass != null) {
             OsmSubtitleSizeHelper.bindAss(view, ass)
         }
-        OsmSubtitleSizeHelper.apply(view, _state.value.subtitleSizePercent)
+        OsmSubtitleStyleHelper.applyTransparentStyle(view, _state.value.subtitleSizePercent)
     }
 
     fun loadItem(
@@ -96,6 +96,7 @@ class OsmPlayerSession(
         startPositionMs: Long? = null,
         preselectedAudioIndex: Int? = null,
         preselectedSubtitleIndex: Int? = null,
+        preselectedSubtitleSelection: SubtitleSelection? = null,
     ) {
         coroutineScope.launch {
             stopActiveTranscode()
@@ -139,11 +140,23 @@ class OsmPlayerSession(
                     audioLangPriority = acctPrefs?.playback?.effectiveAudioPriority.orEmpty(),
                     fallbackDefaultIndex = info.defaultAudioStreamIndex ?: activeSource.defaultAudioStreamIndex,
                 )
-                val chosenSubtitle = preselectedSubtitleIndex ?: TrackPreselector.selectSubtitleStreamIndex(
-                    source = activeSource,
-                    subtitlePriority = acctPrefs?.playback?.effectiveSubtitlePriority.orEmpty(),
-                    fallbackDefaultIndex = info.defaultSubtitleStreamIndex ?: activeSource.defaultSubtitleStreamIndex,
-                )
+                val titleId = detail.seriesId ?: detail.id
+                val savedSubtitleChoice = prefsStore.subtitleChoice(scope, titleId)
+                val resolvedSubtitleSelection: SubtitleSelection? = when {
+                    preselectedSubtitleSelection != null -> preselectedSubtitleSelection
+                    preselectedSubtitleIndex != null -> SubtitleSelection.Stream(preselectedSubtitleIndex)
+                    else -> activeSource.initialSubtitle(
+                        choice = savedSubtitleChoice,
+                        subtitlePriority = acctPrefs?.playback?.effectiveSubtitlePriority.orEmpty(),
+                        fallbackDefaultIndex = info.defaultSubtitleStreamIndex ?: activeSource.defaultSubtitleStreamIndex,
+                    )
+                }
+                val chosenSubtitle: Int? = when (resolvedSubtitleSelection) {
+                    is SubtitleSelection.Stream -> resolvedSubtitleSelection.index
+                    SubtitleSelection.Off, SubtitleSelection.Translation, null -> null
+                }
+                val startWithAiTranslation = resolvedSubtitleSelection == SubtitleSelection.Translation &&
+                    !activeSource.subtitleTranslation?.key.isNullOrBlank()
 
                 val totalDurMs = ((activeSource.runTimeTicks ?: detail.runTimeTicks ?: 0L) / 10_000L).coerceAtLeast(0L)
                 val chapters = activeSource.chapters ?: detail.chapters.orEmpty()
@@ -210,6 +223,9 @@ class OsmPlayerSession(
                     startPositionMs = resumeMs,
                     playWhenReady = true,
                 )
+                if (startWithAiTranslation) {
+                    toggleAiSubtitleTranslation(true)
+                }
             } catch (e: Exception) {
                 _state.update {
                     it.copy(
@@ -633,7 +649,21 @@ class OsmPlayerSession(
     }
 
     fun selectSubtitleStream(streamIndex: Int?) {
-        _state.update { it.copy(selectedSubtitleIndex = streamIndex) }
+        _state.update { it.copy(selectedSubtitleIndex = streamIndex, aiTranslationEnabled = false) }
+        translationJob?.cancel()
+        val item = _state.value.item
+        val source = _state.value.activeSource
+        if (item != null) {
+            val titleId = item.seriesId ?: item.id
+            val choice = if (streamIndex == null) {
+                SubtitleChoice.Off
+            } else {
+                source?.subtitleStreams?.firstOrNull { it.index == streamIndex }?.let {
+                    SubtitleChoice.Track(language = it.language, label = it.formattedLabel)
+                }
+            }
+            prefsStore.setSubtitleChoice(scope, titleId, choice)
+        }
         exoPlayer?.let { applySelectedTracksToExo(it) }
     }
 
@@ -672,12 +702,23 @@ class OsmPlayerSession(
     fun toggleAiSubtitleTranslation(enabled: Boolean) {
         _state.update { it.copy(aiTranslationEnabled = enabled) }
         translationJob?.cancel()
-        if (!enabled) return
+        val item = _state.value.item
+        if (!enabled) {
+            if (item != null && _state.value.selectedSubtitleIndex == null) {
+                prefsStore.setSubtitleChoice(scope, item.seriesId ?: item.id, SubtitleChoice.Off)
+            }
+            return
+        }
         val ctrl = translationController
         if (ctrl == null) {
             _state.update { it.copy(aiTranslationEnabled = false, notice = "当前片源未提供 AI 字幕翻译方案") }
             return
         }
+        if (item != null) {
+            prefsStore.setSubtitleChoice(scope, item.seriesId ?: item.id, SubtitleChoice.Translation)
+        }
+        _state.update { it.copy(selectedSubtitleIndex = null) }
+        exoPlayer?.let { applySelectedTracksToExo(it) }
         translationJob = coroutineScope.launch {
             launch { ctrl.cues.collect { cues -> _state.update { it.copy(aiTranslatedCues = cues) } } }
             while (isActive && _state.value.aiTranslationEnabled && !ctrl.isComplete) {

@@ -3,6 +3,7 @@ package com.onestopmedia.osm.core.network
 import com.onestopmedia.osm.core.model.MediaItem
 import com.onestopmedia.osm.core.model.MediaSource
 import com.onestopmedia.osm.core.model.MediaStream
+import com.onestopmedia.osm.core.model.MusicGroup
 import com.onestopmedia.osm.core.model.OsmClientIdentity
 import com.onestopmedia.osm.core.model.OsmPreferenceScope
 import com.onestopmedia.osm.core.model.OsmUrlNormalizer
@@ -158,18 +159,20 @@ object PlaybackAddressResolver {
         if (serverEndpoint.isBlank()) return null
         val (targetId, tag) = when (imageType) {
             "Backdrop" -> {
-                val ownTag = item.backdropImageTags?.firstOrNull()
-                if (!ownTag.isNullOrBlank()) {
-                    item.id to ownTag
-                } else if (!item.parentBackdropItemId.isNullOrBlank()) {
-                    item.parentBackdropItemId to item.parentBackdropImageTags?.firstOrNull()
-                } else {
-                    item.id to item.resolvedPrimaryImageTag
+                val ownTag = item.backdropImageTags?.firstOrNull()?.takeIf { it.isNotBlank() }
+                val parentTag = item.parentBackdropImageTags?.firstOrNull()?.takeIf { it.isNotBlank() }
+                val mapTag = item.imageTags?.get("Backdrop")?.takeIf { it.isNotBlank() }
+                when {
+                    ownTag != null -> item.id to ownTag
+                    !item.parentBackdropItemId.isNullOrBlank() && parentTag != null ->
+                        item.parentBackdropItemId to parentTag
+                    mapTag != null -> item.id to mapTag
+                    else -> return null
                 }
             }
             "Logo" -> {
-                val ownTag = item.imageTags?.get("Logo")
-                if (!ownTag.isNullOrBlank()) {
+                val ownTag = item.imageTags?.get("Logo")?.takeIf { it.isNotBlank() }
+                if (ownTag != null) {
                     item.id to ownTag
                 } else if (!item.parentLogoItemId.isNullOrBlank() && !item.parentLogoImageTag.isNullOrBlank()) {
                     item.parentLogoItemId to item.parentLogoImageTag
@@ -177,9 +180,15 @@ object PlaybackAddressResolver {
                     return null
                 }
             }
-            else -> item.id to item.resolvedPrimaryImageTag
+            else -> item.id to (item.imageTags?.get(imageType)?.takeIf { it.isNotBlank() } ?: item.resolvedPrimaryImageTag)
         }
         if (targetId.isBlank()) return null
+        val isLibraryOrPhoto = item.type.equals("Photo", ignoreCase = true) ||
+            item.type.equals("CollectionFolder", ignoreCase = true) ||
+            item.id.startsWith("library-")
+        if (tag.isNullOrBlank() && imageType == "Primary" && !isLibraryOrPhoto) {
+            return null
+        }
         val base = OsmUrlNormalizer.normalizeBaseUrl(serverEndpoint)
         val params = buildList {
             if (maxWidth > 0) add("maxWidth=$maxWidth")
@@ -221,6 +230,22 @@ object PlaybackAddressResolver {
             if (accessToken.isNotBlank()) add("X-Emby-Token=${encodeQuery(accessToken)}")
         }.joinToString("&")
         return "$base/api/tv/Users/${encodeSegment(userId)}/Images/Primary?$params"
+    }
+
+    fun musicArtworkUrl(
+        group: MusicGroup,
+        serverEndpoint: String,
+        accessToken: String,
+        maxWidth: Int = 360,
+    ): String? {
+        val coverId = group.coverItemId?.takeIf { it.isNotBlank() } ?: return null
+        return itemPrimaryImageUrlById(
+            itemId = coverId,
+            imageTag = group.coverImageTag,
+            serverEndpoint = serverEndpoint,
+            accessToken = accessToken,
+            maxWidth = maxWidth,
+        )
     }
 
     fun photoImageUrl(

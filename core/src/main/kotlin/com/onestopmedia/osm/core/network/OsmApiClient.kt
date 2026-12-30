@@ -276,7 +276,7 @@ class OsmApiClient(
     suspend fun fetchPersonalRecommendations(limit: Int = 8): List<MediaItem> =
         requestJson<ItemsPage<MediaItem>>(
             method = "GET",
-            path = "$encodedUserPath/Items/Recommendations",
+            path = "$encodedUserPath/Items/PersonalRecommendations",
             query = listOf("Limit" to limit.toString(), "Fields" to "Overview,Genres,PrimaryImageAspectRatio"),
         ).items
 
@@ -586,8 +586,24 @@ class OsmApiClient(
     // ==================== Photos ====================
 
     suspend fun fetchPhotoLibraryCounts(): Map<String, Int> {
-        val raw = sendRaw("GET", "/api/tv/Photos/Counts", emptyList(), null, true)
-        return runCatching { json.decodeFromString<Map<String, Int>>(raw.decodeToString()) }.getOrDefault(emptyMap())
+        val raw = sendRaw("GET", "$encodedUserPath/Photos/Libraries", emptyList(), null, true)
+        return runCatching {
+            val el = json.parseToJsonElement(raw.decodeToString())
+            val obj = el.jsonObject
+            val items = obj["items"]?.jsonArray
+            if (items != null) {
+                buildMap {
+                    for (entry in items) {
+                        val libObj = entry.jsonObject
+                        val id = libObj["id"]?.jsonPrimitive?.intOrNull ?: continue
+                        val count = libObj["count"]?.jsonPrimitive?.intOrNull ?: continue
+                        put("library-$id", count)
+                    }
+                }
+            } else {
+                json.decodeFromJsonElement<Map<String, Int>>(obj)
+            }
+        }.getOrDefault(emptyMap())
     }
 
     suspend fun fetchPhotos(
@@ -596,17 +612,25 @@ class OsmApiClient(
         place: String? = null,
         dateFrom: String? = null,
         dateTo: String? = null,
-        sort: String = "taken_desc",
+        sort: String = "taken_at",
+        order: String = "desc",
         start: Int = 0,
         limit: Int = 60,
+        latestOnly: Boolean = false,
     ): PhotosPageResponse {
-        val query = mutableListOf("sort" to sort, "start" to start.toString(), "limit" to limit.toString())
+        val query = mutableListOf(
+            "sort" to sort,
+            "order" to order,
+            "start" to start.toString(),
+            "limit" to limit.toString(),
+        )
         if (libraryId != null) query += "library_id" to libraryId.toString()
-        if (personId != null) query += "person_id" to personId.toString()
-        if (!place.isNullOrBlank()) query += "place" to place
+        if (personId != null) query += "person_ids" to personId.toString()
+        if (!place.isNullOrBlank()) query += "city" to place
         if (!dateFrom.isNullOrBlank()) query += "date_from" to dateFrom
         if (!dateTo.isNullOrBlank()) query += "date_to" to dateTo
-        return requestJson("GET", "/api/tv/Photos", query)
+        if (latestOnly) query += "latest_only" to "true"
+        return requestJson("GET", "$encodedUserPath/Photos", query)
     }
 
     suspend fun fetchPhotoDetail(photoId: Int): PhotoDetailResponse =
@@ -1080,6 +1104,9 @@ class OsmApiClient(
     companion object {
         private const val CLIENT_PREFERENCES_PATH = "/api/tv/Users/Me/ClientPreferences"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+
+        fun numericLibraryId(rawLibraryId: String): Int? =
+            rawLibraryId.removePrefix("library-").toIntOrNull()
 
         fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)

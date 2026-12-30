@@ -4,20 +4,24 @@ import android.content.Context
 import android.os.Build
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.BrokenImage
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import coil3.ImageLoader
-import coil3.compose.SubcomposeAsyncImage
+import coil3.compose.AsyncImage
 import coil3.disk.DiskCache
 import coil3.gif.AnimatedImageDecoder
 import coil3.gif.GifDecoder
@@ -26,6 +30,7 @@ import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import coil3.request.CachePolicy
 import coil3.request.ImageRequest
 import coil3.request.crossfade
+import coil3.size.Precision
 import com.onestopmedia.osm.core.model.OsmPreferenceScope
 import com.onestopmedia.osm.core.network.OsmImageCacheKey
 import okhttp3.OkHttpClient
@@ -113,7 +118,8 @@ fun OsmRemoteImage(
     modifier: Modifier = Modifier,
     contentScale: ContentScale = ContentScale.Crop,
     placeholderIcon: ImageVector = Icons.Rounded.Movie,
-    maxSizePx: Int? = null,
+    maxSizePx: Int? = 720,
+    fallback: (@Composable BoxScope.() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val imageLoader = remember(context) { OsmImageLoaderFactory.get(context) }
@@ -123,11 +129,15 @@ fun OsmRemoteImage(
             modifier = modifier.background(OsmTokens.Surface),
             contentAlignment = Alignment.Center,
         ) {
-            Icon(
-                imageVector = placeholderIcon,
-                contentDescription = contentDescription,
-                tint = OsmTokens.TextSecondary.copy(alpha = 0.45f),
-            )
+            if (fallback != null) {
+                fallback()
+            } else {
+                Icon(
+                    imageVector = placeholderIcon,
+                    contentDescription = contentDescription,
+                    tint = OsmTokens.TextSecondary.copy(alpha = 0.45f),
+                )
+            }
         }
         return
     }
@@ -147,33 +157,37 @@ fun OsmRemoteImage(
                 if (maxSizePx != null && maxSizePx > 0) {
                     size(maxSizePx, maxSizePx)
                 }
+                precision(Precision.INEXACT)
             }
-            .crossfade(true)
+            .crossfade(160)
             .build()
     }
 
-    SubcomposeAsyncImage(
-        model = request,
-        imageLoader = imageLoader,
-        contentDescription = contentDescription,
-        modifier = modifier,
-        contentScale = contentScale,
-        loading = {
-            OsmShimmerBox(modifier = Modifier.fillMaxSize())
-        },
-        error = {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(OsmTokens.Surface),
-                contentAlignment = Alignment.Center,
-            ) {
+    var failed by remember(url) { mutableStateOf(false) }
+
+    Box(
+        modifier = modifier.background(OsmTokens.Surface),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (failed) {
+            if (fallback != null) {
+                fallback()
+            } else {
                 Icon(
                     imageVector = Icons.Rounded.BrokenImage,
                     contentDescription = contentDescription,
                     tint = OsmTokens.TextSecondary.copy(alpha = 0.35f),
                 )
             }
-        },
-    )
+        } else {
+            AsyncImage(
+                model = request,
+                imageLoader = imageLoader,
+                contentDescription = contentDescription,
+                modifier = Modifier.fillMaxSize(),
+                contentScale = contentScale,
+                onError = { failed = true },
+            )
+        }
+    }
 }

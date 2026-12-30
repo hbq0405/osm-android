@@ -18,6 +18,7 @@ import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -142,6 +143,23 @@ fun OsmSectionHeader(
     }
 }
 
+private val CardShape14 = RoundedCornerShape(14.dp)
+private val CardShape16 = RoundedCornerShape(16.dp)
+private val BadgeShape8 = RoundedCornerShape(8.dp)
+private val ResumeBottomScrim = Brush.verticalGradient(
+    colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.72f)),
+)
+private val LibraryBottomScrim = Brush.verticalGradient(
+    colorStops = arrayOf(
+        0.0f to Color.Transparent,
+        0.45f to Color.Black.copy(alpha = 0.14f),
+        1.0f to Color.Black.copy(alpha = 0.78f),
+    ),
+)
+private val LibraryFallbackBrush = Brush.linearGradient(
+    colors = listOf(OsmTokens.SurfaceRaised, OsmTokens.Surface),
+)
+
 @Composable
 fun OsmPosterCard(
     item: MediaItem,
@@ -157,28 +175,28 @@ fun OsmPosterCard(
     Column(
         modifier = modifier
             .width(width)
-            .clip(RoundedCornerShape(14.dp))
+            .clip(CardShape14)
             .clickable(onClick = onClick),
     ) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(aspectRatio)
-                .clip(RoundedCornerShape(14.dp))
-                .border(0.8.dp, OsmTokens.Hairline, RoundedCornerShape(14.dp)),
+                .clip(CardShape14)
+                .border(0.8.dp, OsmTokens.Hairline, CardShape14),
         ) {
             OsmRemoteImage(
                 url = imageUrl,
                 scope = scope,
                 contentDescription = item.name,
                 modifier = Modifier.fillMaxSize(),
-                maxSizePx = 420,
+                maxSizePx = 360,
             )
             val topRating = item.ratings.firstOrNull()
             if (topRating != null) {
                 Surface(
                     color = Color.Black.copy(alpha = 0.68f),
-                    shape = RoundedCornerShape(8.dp),
+                    shape = BadgeShape8,
                     modifier = Modifier
                         .align(Alignment.TopEnd)
                         .padding(6.dp),
@@ -201,7 +219,7 @@ fun OsmPosterCard(
             if (label != null) {
                 Surface(
                     color = accent.copy(alpha = 0.90f),
-                    shape = RoundedCornerShape(8.dp),
+                    shape = BadgeShape8,
                     modifier = Modifier
                         .align(Alignment.TopStart)
                         .padding(6.dp),
@@ -240,13 +258,15 @@ fun OsmPosterCard(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
-        val sub = buildList {
-            item.productionYear?.let { add(it.toString()) }
-            item.episodeCodeLabel?.let { add(it) }
-            if (item.type.equals("Series", ignoreCase = true) && (item.childCount ?: 0) > 0) {
-                add("${item.childCount} 季")
-            }
-        }.joinToString(" · ")
+        val sub = remember(item.productionYear, item.episodeCodeLabel, item.type, item.childCount) {
+            buildList {
+                item.productionYear?.let { add(it.toString()) }
+                item.episodeCodeLabel?.let { add(it) }
+                if (item.type.equals("Series", ignoreCase = true) && (item.childCount ?: 0) > 0) {
+                    add("${item.childCount} 季")
+                }
+            }.joinToString(" · ")
+        }
         if (sub.isNotBlank()) {
             Text(
                 text = sub,
@@ -272,31 +292,27 @@ fun OsmResumeCard(
     Column(
         modifier = modifier
             .width(width)
-            .clip(RoundedCornerShape(16.dp))
+            .clip(CardShape16)
             .clickable(onClick = onClick),
     ) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(16f / 9f)
-                .clip(RoundedCornerShape(16.dp))
-                .border(0.8.dp, OsmTokens.Hairline, RoundedCornerShape(16.dp)),
+                .clip(CardShape16)
+                .border(0.8.dp, OsmTokens.Hairline, CardShape16),
         ) {
             OsmRemoteImage(
                 url = imageUrl,
                 scope = scope,
                 contentDescription = item.name,
                 modifier = Modifier.fillMaxSize(),
-                maxSizePx = 640,
+                maxSizePx = 480,
             )
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(
-                        Brush.verticalGradient(
-                            colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.72f)),
-                        ),
-                    ),
+                    .background(ResumeBottomScrim),
             )
             Surface(
                 color = accent.copy(alpha = 0.9f),
@@ -350,6 +366,107 @@ fun OsmResumeCard(
                         .fillMaxHeight()
                         .fillMaxWidth(item.playbackProgressFraction.coerceAtLeast(0.03f))
                         .background(accent),
+                )
+            }
+        }
+    }
+}
+
+/**
+ * 16:9 Media Library banner cover card (aligned with `osm-ios`'s `OSMLibraryCard`).
+ * Loads the server `Primary` cover image via `OsmRemoteImage`, overlays a soft bottom gradient
+ * scrim with library name & item count, and gracefully falls back to a gradient + icon card
+ * when cover artwork is absent or fails to load.
+ */
+@Composable
+fun OsmLibraryCard(
+    library: MediaItem,
+    imageUrl: String?,
+    scope: OsmPreferenceScope,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    cornerRadius: Dp = 16.dp,
+    showItemCountBadge: Boolean = true,
+    countOverride: Int? = null,
+    maxSizePx: Int = 640,
+) {
+    val accent = LocalOsmTheme.current.accent
+    val shape = remember(cornerRadius) { RoundedCornerShape(cornerRadius) }
+    val ct = library.collectionType?.lowercase().orEmpty()
+    val icon = when {
+        library.isLibraryGroup -> Icons.Rounded.CollectionsBookmark
+        ct == "movies" -> Icons.Rounded.Movie
+        ct == "tvshows" -> Icons.Rounded.Tv
+        ct == "music" -> Icons.Rounded.LibraryMusic
+        ct == "photos" -> Icons.Rounded.PhotoLibrary
+        ct == "homevideos" -> Icons.Rounded.VideoLibrary
+        ct == "boxsets" -> Icons.Rounded.FolderCopy
+        else -> Icons.Rounded.VideoLibrary
+    }
+    val itemCount = (countOverride ?: library.childCount ?: library.recursiveItemCount)?.takeIf { it > 0 }
+    val countLabel = if (showItemCountBadge && itemCount != null) {
+        if (ct == "photos") "$itemCount 张照片" else "$itemCount 项"
+    } else {
+        null
+    }
+
+    Box(
+        modifier = modifier
+            .aspectRatio(16f / 9f)
+            .clip(shape)
+            .border(0.8.dp, OsmTokens.Hairline, shape)
+            .clickable(onClick = onClick),
+    ) {
+        OsmRemoteImage(
+            url = imageUrl,
+            scope = scope,
+            contentDescription = library.name,
+            modifier = Modifier.fillMaxSize(),
+            maxSizePx = maxSizePx,
+            fallback = {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(LibraryFallbackBrush),
+                ) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        tint = accent.copy(alpha = 0.82f),
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(12.dp)
+                            .size(28.dp),
+                    )
+                }
+            },
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(LibraryBottomScrim),
+        )
+        Column(
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .fillMaxWidth()
+                .padding(horizontal = 11.dp, vertical = 9.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = library.name,
+                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                color = Color.White,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (countLabel != null) {
+                Text(
+                    text = countLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color.White.copy(alpha = 0.82f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }

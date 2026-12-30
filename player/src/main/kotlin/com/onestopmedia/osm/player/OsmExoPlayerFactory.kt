@@ -293,6 +293,13 @@ object OsmExoPlayerFactory {
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
             .build()
 
+        if (subtitleView != null) {
+            OsmSubtitleStyleHelper.applyTransparentStyle(
+                subtitleView,
+                (subtitleView.getTag(R.id.subtitle_size_percent) as? Int) ?: 100,
+            )
+        }
+
         if (assHandler != null) {
             assHandler.init(player)
             if (subtitleView != null) {

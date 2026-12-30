@@ -7,6 +7,7 @@ import android.app.RemoteAction
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.Typeface
 import android.graphics.drawable.Icon
 import android.os.Build
 import android.util.Rational
@@ -23,6 +24,7 @@ import androidx.media3.exoplayer.RendererConfiguration
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.SampleStream
 import androidx.media3.exoplayer.text.TextRenderer
+import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.SubtitleView
 import com.onestopmedia.osm.core.model.MediaItem
 import com.onestopmedia.osm.core.model.MediaSource as OsmMediaSource
@@ -168,6 +170,33 @@ class SubtitleOffsetClock(durationMs: Long = 0L) {
 }
 
 /**
+ * Transparent outlined caption style helper (matching `OSM-TV`'s `TvPlayerFactory.java`)
+ * so text subtitles (SRT/VTT/etc.) never display Media3's default opaque black box,
+ * without interfering with `ass-media` libass rendering or PGS bitmap subtitles.
+ */
+@OptIn(UnstableApi::class)
+object OsmSubtitleStyleHelper {
+    val EDGE_OUTLINE_COLOR: Int = Color.argb(230, 0, 0, 0)
+
+    fun createTransparentCaptionStyle(): CaptionStyleCompat = CaptionStyleCompat(
+        Color.WHITE,
+        Color.TRANSPARENT,
+        Color.TRANSPARENT,
+        CaptionStyleCompat.EDGE_TYPE_OUTLINE,
+        EDGE_OUTLINE_COLOR,
+        Typeface.DEFAULT_BOLD,
+    )
+
+    fun applyTransparentStyle(view: SubtitleView?, sizePercent: Int = 100) {
+        if (view == null) return
+        view.setStyle(createTransparentCaptionStyle())
+        view.setApplyEmbeddedStyles(false)
+        view.setApplyEmbeddedFontSizes(false)
+        OsmSubtitleSizeHelper.apply(view, sizePercent)
+    }
+}
+
+/**
  * Subtitle font-size & PGS bitmap scaling helper ported from `OSM-TV`'s `SubtitleSize.java`.
  */
 @OptIn(UnstableApi::class)
@@ -190,7 +219,8 @@ object OsmSubtitleSizeHelper {
         view.setTag(R.id.subtitle_size_percent, clamped)
         val scale = clamped / 100f
         view.setFractionalTextSize(SubtitleView.DEFAULT_TEXT_SIZE_FRACTION * scale)
-        view.setApplyEmbeddedFontSizes(clamped == 100)
+        view.setApplyEmbeddedStyles(false)
+        view.setApplyEmbeddedFontSizes(false)
         val handler = view.getTag(R.id.subtitle_ass_handler) as? AssHandler
         handler?.render?.setFontScale(scale)
     }

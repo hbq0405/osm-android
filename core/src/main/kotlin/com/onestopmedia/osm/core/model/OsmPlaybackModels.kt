@@ -318,3 +318,60 @@ object TrackPreselector {
         }
     }
 }
+
+/**
+ * Remembered subtitle preference per title (matching `osm-ios`'s `OSMSubtitleChoice`).
+ */
+@Serializable
+sealed class SubtitleChoice {
+    @Serializable
+    @SerialName("off")
+    data object Off : SubtitleChoice()
+
+    @Serializable
+    @SerialName("translation")
+    data object Translation : SubtitleChoice()
+
+    @Serializable
+    @SerialName("track")
+    data class Track(
+        val language: String? = null,
+        val label: String,
+    ) : SubtitleChoice()
+}
+
+/**
+ * Concrete subtitle selection for a specific `MediaSource` (matching `osm-ios`'s `OSMSubtitleSelection`).
+ */
+sealed class SubtitleSelection {
+    data object Off : SubtitleSelection()
+    data object Translation : SubtitleSelection()
+    data class Stream(val index: Int) : SubtitleSelection()
+}
+
+/**
+ * Resolves the initial subtitle selection for this source: remembered choice where offered,
+ * otherwise account subtitle priority / server default / AI translation plan.
+ */
+fun MediaSource.initialSubtitle(
+    choice: SubtitleChoice?,
+    subtitlePriority: List<String> = emptyList(),
+    fallbackDefaultIndex: Int? = defaultSubtitleStreamIndex,
+): SubtitleSelection? {
+    val canTranslate = !subtitleTranslation?.key.isNullOrBlank()
+    when (choice) {
+        SubtitleChoice.Off -> return SubtitleSelection.Off
+        SubtitleChoice.Translation -> if (canTranslate) return SubtitleSelection.Translation
+        is SubtitleChoice.Track -> {
+            val sameLanguage = subtitleStreams.filter { it.language == choice.language }
+            val match = sameLanguage.firstOrNull { it.formattedLabel == choice.label }
+                ?: sameLanguage.firstOrNull { it.displayTitle == choice.label }
+                ?: if (choice.language == null) null else sameLanguage.firstOrNull()
+            if (match != null) return SubtitleSelection.Stream(match.index)
+        }
+        null -> Unit
+    }
+    val preferred = TrackPreselector.selectSubtitleStreamIndex(this, subtitlePriority, fallbackDefaultIndex)
+    if (preferred != null && preferred >= 0) return SubtitleSelection.Stream(preferred)
+    return if (canTranslate) SubtitleSelection.Translation else null
+}

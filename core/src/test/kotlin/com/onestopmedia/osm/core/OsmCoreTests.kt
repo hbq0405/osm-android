@@ -6,6 +6,8 @@ import com.onestopmedia.osm.core.storage.InMemoryKeyValueStorage
 import com.onestopmedia.osm.core.storage.PlaybackPreferencesStore
 import com.onestopmedia.osm.core.storage.SecureSessionStore
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.json.Json
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.Assert.*
@@ -308,5 +310,113 @@ class OsmCoreTests {
         } finally {
             server.shutdown()
         }
+    }
+
+    @Test
+    fun itemsPage_decodesTopLevelArrayAndPagedObject() {
+        val json = Json { ignoreUnknownKeys = true; isLenient = true; coerceInputValues = true }
+
+        val arrayPayload = """[{"Id":"m1","Name":"流浪地球","Type":"Movie"},{"Id":"m2","Name":"三体","Type":"Series"}]"""
+        val arrayPage = json.decodeFromString<ItemsPage<MediaItem>>(arrayPayload)
+        assertEquals(2, arrayPage.items.size)
+        assertEquals(2, arrayPage.totalRecordCount)
+        assertEquals(0, arrayPage.startIndex)
+        assertEquals("m1", arrayPage.items[0].id)
+        assertEquals("三体", arrayPage.items[1].name)
+
+        val objectPayload = """{"Items":[{"Id":"m3","Name":"繁花","Type":"Series"}],"TotalRecordCount":42,"StartIndex":10,"NextStartIndex":20}"""
+        val objectPage = json.decodeFromString<ItemsPage<MediaItem>>(objectPayload)
+        assertEquals(1, objectPage.items.size)
+        assertEquals(42, objectPage.totalRecordCount)
+        assertEquals(10, objectPage.startIndex)
+        assertEquals(20, objectPage.nextStartIndex)
+        assertEquals("m3", objectPage.items[0].id)
+    }
+
+    @Test
+    fun apiClient_usesPersonalRecommendationsPathAndParsesArrayLatestItems() = runTest {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val base = server.url("").toString().trimEnd('/')
+            val api = OsmApiClient(serverEntry = base, accessToken = "tok-1", userId = "u1")
+
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """{"Items":[{"Id":"rec-1","Name":"沙丘2","Type":"Movie"}],"TotalRecordCount":1}""",
+                ),
+            )
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """[{"Id":"lat-1","Name":"奥本海默","Type":"Movie"},{"Id":"lat-2","Name":"进击的巨人","Type":"Series"}]""",
+                ),
+            )
+
+            val recs = api.fetchPersonalRecommendations(limit = 6)
+            assertEquals(listOf("rec-1"), recs.map { it.id })
+            val recReq = server.takeRequest()
+            assertTrue(
+                "Expected PersonalRecommendations path, got ${recReq.path}",
+                recReq.path?.startsWith("/api/tv/Users/u1/Items/PersonalRecommendations?") == true,
+            )
+
+            val latest = api.fetchLatestItems(parentId = "library-1", limit = 14)
+            assertEquals(listOf("lat-1", "lat-2"), latest.map { it.id })
+            val latestReq = server.takeRequest()
+            assertTrue(
+                "Expected Latest path, got ${latestReq.path}",
+                latestReq.path?.startsWith("/api/tv/Users/u1/Items/Latest?") == true,
+            )
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun mediaStream_formattedLabelMatchesOsmIosAndSubtitleChoiceResolves() {
+        val json = Json { ignoreUnknownKeys = true; isLenient = true; coerceInputValues = true }
+        val source = json.decodeFromString<MediaSource>(
+            """
+            {
+              "Id": "v",
+              "SubtitleTranslation": {"Key": "tr-1", "Mode": "translate", "Target": "chs"},
+              "MediaStreams": [
+                {"Index": 1, "Type": "Audio", "Title": "国语", "DisplayTitle": "国语 (DTS-HD MA 5.1)"},
+                {"Index": 2, "Type": "Subtitle", "Language": "chi", "Title": "中文简体", "DisplayTitle": "中文简体 (SUBRIP)"},
+                {"Index": 3, "Type": "Subtitle", "Language": "chi", "Title": "中文简体特效（公映·国语）", "DisplayTitle": "中文简体 (PGSSUB)"},
+                {"Index": 4, "Type": "Subtitle", "Language": "eng", "Title": "", "DisplayTitle": "英文 (SUBRIP)"}
+              ]
+            }
+            """.trimIndent(),
+        )
+
+        assertEquals(listOf("国语 (DTS-HD MA 5.1)"), source.audioStreams.map { it.formattedLabel })
+        assertEquals(
+            listOf("中文简体", "中文简体特效（公映·国语）", "英文 (SUBRIP)"),
+            source.subtitleStreams.map { it.formattedLabel },
+        )
+        assertEquals("实时翻译（简中）", source.subtitleTranslation?.displayLabel)
+        assertEquals("繁简转换（繁中）", SubtitleTranslationPlan(key = "k", mode = "convert", target = "cht").displayLabel)
+
+        // Remembered subtitle choice: Off, Translation, embedded title match, legacy displayTitle match
+        assertEquals(SubtitleSelection.Off, source.initialSubtitle(SubtitleChoice.Off))
+        assertEquals(SubtitleSelection.Translation, source.initialSubtitle(SubtitleChoice.Translation))
+        assertEquals(
+            SubtitleSelection.Stream(3),
+            source.initialSubtitle(SubtitleChoice.Track(language = "chi", label = "中文简体特效（公映·国语）")),
+        )
+        assertEquals(
+            SubtitleSelection.Stream(3),
+            source.initialSubtitle(SubtitleChoice.Track(language = "chi", label = "中文简体 (PGSSUB)")),
+        )
+
+        // Account partitioning for remembered subtitle choice
+        val store = PlaybackPreferencesStore(InMemoryKeyValueStorage())
+        val scopeA = OsmPreferenceScope("https://srv.example.com", "u1")
+        val scopeB = OsmPreferenceScope("https://srv.example.com", "u2")
+        val choice = SubtitleChoice.Track(language = "chi", label = "中文简体特效（公映·国语）")
+        store.setSubtitleChoice(scopeA, "series-1", choice)
+        assertEquals(choice, store.subtitleChoice(scopeA, "series-1"))
+        assertNull(store.subtitleChoice(scopeB, "series-1"))
     }
 }

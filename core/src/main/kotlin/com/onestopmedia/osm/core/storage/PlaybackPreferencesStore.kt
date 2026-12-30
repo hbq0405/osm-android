@@ -6,6 +6,7 @@ import com.onestopmedia.osm.core.model.DanmakuSwitch
 import com.onestopmedia.osm.core.model.OsmClientPreferences
 import com.onestopmedia.osm.core.model.OsmPreferenceScope
 import com.onestopmedia.osm.core.model.SkipMode
+import com.onestopmedia.osm.core.model.SubtitleChoice
 import com.onestopmedia.osm.core.model.UnsentStop
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -67,6 +68,29 @@ class PlaybackPreferencesStore(
     private fun loadSeasonAudioLocks(scope: OsmPreferenceScope): Map<String, Int> {
         val raw = storage.getString(scopedKey(scope, "season_audio_locks")) ?: return emptyMap()
         return runCatching { json.decodeFromString<Map<String, Int>>(raw) }.getOrDefault(emptyMap())
+    }
+
+    // ==================== Per-Title Subtitle Choice ====================
+
+    fun subtitleChoice(scope: OsmPreferenceScope, titleId: String): SubtitleChoice? {
+        if (titleId.isBlank()) return null
+        return loadSubtitleChoices(scope)[titleId]
+    }
+
+    fun setSubtitleChoice(scope: OsmPreferenceScope, titleId: String, choice: SubtitleChoice?) {
+        if (titleId.isBlank()) return
+        val map = loadSubtitleChoices(scope).toMutableMap()
+        if (choice == null) {
+            map.remove(titleId)
+        } else {
+            map[titleId] = choice
+        }
+        storage.putString(scopedKey(scope, "subtitle_choices"), json.encodeToString(map))
+    }
+
+    private fun loadSubtitleChoices(scope: OsmPreferenceScope): Map<String, SubtitleChoice> {
+        val raw = storage.getString(scopedKey(scope, "subtitle_choices")) ?: return emptyMap()
+        return runCatching { json.decodeFromString<Map<String, SubtitleChoice>>(raw) }.getOrDefault(emptyMap())
     }
 
     // ==================== Library Sort ====================

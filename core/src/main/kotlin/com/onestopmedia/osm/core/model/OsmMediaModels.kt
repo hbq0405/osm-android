@@ -1,16 +1,100 @@
 package com.onestopmedia.osm.core.model
 
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.descriptors.SerialDescriptor
+import kotlinx.serialization.descriptors.buildClassSerialDescriptor
+import kotlinx.serialization.descriptors.element
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonDecoder
+import kotlinx.serialization.json.JsonEncoder
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonPrimitive
 import java.util.Locale
 
-@Serializable
+@Serializable(with = ItemsPageSerializer::class)
 data class ItemsPage<T>(
     @SerialName("Items") val items: List<T> = emptyList(),
-    @SerialName("TotalRecordCount") val totalRecordCount: Int = 0,
+    @SerialName("TotalRecordCount") val totalRecordCount: Int = items.size,
     @SerialName("StartIndex") val startIndex: Int = 0,
     @SerialName("NextStartIndex") val nextStartIndex: Int? = null,
 )
+
+/**
+ * Decodes both object pages (`{"Items":[...],"TotalRecordCount":...}`) and bare top-level JSON
+ * arrays (`[...]`, as returned by Emby/OSM `/Items/Latest`), matching `osm-ios`'s `OSMItemsPage`.
+ */
+class ItemsPageSerializer<T>(
+    private val itemSerializer: KSerializer<T>,
+) : KSerializer<ItemsPage<T>> {
+    private val listSerializer = ListSerializer(itemSerializer)
+
+    override val descriptor: SerialDescriptor = buildClassSerialDescriptor("ItemsPage") {
+        element("Items", listSerializer.descriptor, isOptional = true)
+        element<Int>("TotalRecordCount", isOptional = true)
+        element<Int>("StartIndex", isOptional = true)
+        element<Int?>("NextStartIndex", isOptional = true)
+    }
+
+    override fun deserialize(decoder: Decoder): ItemsPage<T> {
+        val jsonDecoder = decoder as? JsonDecoder
+            ?: throw SerializationException("ItemsPageSerializer requires JSON decoding")
+        return when (val element = jsonDecoder.decodeJsonElement()) {
+            is JsonArray -> {
+                val decoded = jsonDecoder.json.decodeFromJsonElement(listSerializer, element)
+                ItemsPage(
+                    items = decoded,
+                    totalRecordCount = decoded.size,
+                    startIndex = 0,
+                    nextStartIndex = null,
+                )
+            }
+            is JsonObject -> {
+                val itemsEl = element["Items"] ?: element["items"]
+                val decoded = if (itemsEl is JsonArray) {
+                    jsonDecoder.json.decodeFromJsonElement(listSerializer, itemsEl)
+                } else {
+                    emptyList()
+                }
+                val total = (element["TotalRecordCount"] ?: element["totalRecordCount"])
+                    ?.let { (it as? JsonPrimitive)?.intOrNull }
+                    ?: decoded.size
+                val start = (element["StartIndex"] ?: element["startIndex"])
+                    ?.let { (it as? JsonPrimitive)?.intOrNull }
+                    ?: 0
+                val nextStart = (element["NextStartIndex"] ?: element["nextStartIndex"])
+                    ?.let { (it as? JsonPrimitive)?.intOrNull }
+                ItemsPage(
+                    items = decoded,
+                    totalRecordCount = total,
+                    startIndex = start,
+                    nextStartIndex = nextStart,
+                )
+            }
+            else -> throw SerializationException("Expected JSON array or object for ItemsPage")
+        }
+    }
+
+    override fun serialize(encoder: Encoder, value: ItemsPage<T>) {
+        val jsonEncoder = encoder as? JsonEncoder
+            ?: throw SerializationException("ItemsPageSerializer requires JSON encoding")
+        val obj = buildJsonObject {
+            put("Items", jsonEncoder.json.encodeToJsonElement(listSerializer, value.items))
+            put("TotalRecordCount", JsonPrimitive(value.totalRecordCount))
+            put("StartIndex", JsonPrimitive(value.startIndex))
+            value.nextStartIndex?.let { put("NextStartIndex", JsonPrimitive(it)) }
+        }
+        jsonEncoder.encodeJsonElement(obj)
+    }
+}
 
 @Serializable
 data class UserData(
@@ -71,7 +155,18 @@ data class SubtitleTranslationPlan(
     @SerialName("Label") val label: String? = null,
     @SerialName("SubtitleOffsetKey") val subtitleOffsetKey: String? = null,
     @SerialName("SubtitleOffsetMs") val subtitleOffsetMs: Int? = null,
-)
+) {
+    val isConvertMode: Boolean get() = mode == "convert"
+
+    val displayLabel: String
+        get() {
+            val explicit = label?.trim()
+            if (!explicit.isNullOrEmpty()) return explicit
+            val modeText = if (isConvertMode) "繁简转换" else "实时翻译"
+            val targetText = if (target == "cht") "繁中" else "简中"
+            return "$modeText（$targetText）"
+        }
+}
 
 @Serializable
 data class MediaStream(
@@ -117,12 +212,15 @@ data class MediaStream(
 
     val formattedLabel: String
         get() {
-            if (isSubtitle && !title.isNullOrBlank()) return title
-            if (!displayTitle.isNullOrBlank()) return displayTitle
+            val cleanTitle = title?.trim()?.takeIf { it.isNotEmpty() }
+            val cleanDisplay = displayTitle?.trim()?.takeIf { it.isNotEmpty() }
+            // Aligned with osm-ios (3324d2c): subtitles prefer server embedded title; audio prefers DisplayTitle.
+            if (isSubtitle && cleanTitle != null) return cleanTitle
+            if (cleanDisplay != null) return cleanDisplay
             val parts = buildList {
-                if (!title.isNullOrBlank()) add(title)
-                if (!language.isNullOrBlank()) add(language.uppercase(Locale.ROOT))
-                if (!codec.isNullOrBlank()) add(codec.uppercase(Locale.ROOT))
+                if (cleanTitle != null) add(cleanTitle)
+                language?.trim()?.takeIf { it.isNotEmpty() }?.let { add(it.uppercase(Locale.ROOT)) }
+                codec?.trim()?.takeIf { it.isNotEmpty() }?.let { add(it.uppercase(Locale.ROOT)) }
                 if ((channels ?: 0) > 0) add("${channels}ch")
             }
             return if (parts.isEmpty()) "轨道 #$index" else parts.joinToString(" · ")
@@ -177,6 +275,7 @@ data class MediaItem(
     @SerialName("OriginalTitle") val originalTitle: String? = null,
     @SerialName("Type") val type: String = "",
     @SerialName("CollectionType") val collectionType: String? = null,
+    @SerialName("SourceType") val sourceType: String? = null,
     @SerialName("Overview") val overview: String? = null,
     @SerialName("Taglines") val taglines: List<String>? = null,
     @SerialName("ProductionYear") val productionYear: Int? = null,
@@ -227,6 +326,9 @@ data class MediaItem(
     @SerialName("MusicVideo") val musicVideo: Boolean? = null,
     @SerialName("ProviderIds") val providerIds: Map<String, String>? = null,
 ) {
+    val isLibraryGroup: Boolean
+        get() = id.startsWith("library-group-") || sourceType.equals("group", ignoreCase = true)
+
     val isPlayable: Boolean
         get() {
             val nonPlayable = setOf("Series", "Season", "Person", "BoxSet", "CollectionFolder", "Folder")

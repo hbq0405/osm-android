@@ -1,18 +1,22 @@
 package com.onestopmedia.osm.player
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.onestopmedia.osm.core.model.SubtitleTranslatedCue
@@ -92,31 +96,62 @@ fun OsmTranslatedSubtitleOverlay(
     ) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             active.forEach { cue ->
-                Box(
-                    modifier = Modifier
-                        .padding(vertical = 2.dp)
-                        .background(Color.Black.copy(alpha = 0.62f), RoundedCornerShape(6.dp))
-                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                Column(
+                    modifier = Modifier.padding(vertical = 2.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text(
-                            text = cue.text,
-                            color = Color.White,
-                            fontSize = (18f * scale).sp,
-                            fontWeight = FontWeight.SemiBold,
-                            textAlign = TextAlign.Center,
+                    OutlinedSubtitleText(
+                        text = cue.text,
+                        color = Color.White,
+                        fontSize = (18f * scale).sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    if (!cue.source.isNullOrBlank()) {
+                        OutlinedSubtitleText(
+                            text = cue.source!!,
+                            color = Color(0xFFE6EFEA),
+                            fontSize = (13f * scale).sp,
+                            fontWeight = FontWeight.Medium,
                         )
-                        if (!cue.source.isNullOrBlank()) {
-                            Text(
-                                text = cue.source!!,
-                                color = Color(0xFFD6E4DF),
-                                fontSize = (13f * scale).sp,
-                                textAlign = TextAlign.Center,
-                            )
-                        }
                     }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun OutlinedSubtitleText(
+    text: String,
+    color: Color,
+    fontSize: TextUnit,
+    fontWeight: FontWeight,
+) {
+    val outlineColor = Color(0xE6000000)
+    Box(contentAlignment = Alignment.Center) {
+        Text(
+            text = text,
+            color = outlineColor,
+            fontSize = fontSize,
+            fontWeight = fontWeight,
+            textAlign = TextAlign.Center,
+            style = TextStyle(
+                drawStyle = Stroke(width = 6f, join = StrokeJoin.Round),
+            ),
+        )
+        Text(
+            text = text,
+            color = color,
+            fontSize = fontSize,
+            fontWeight = fontWeight,
+            textAlign = TextAlign.Center,
+            style = TextStyle(
+                shadow = Shadow(
+                    color = outlineColor,
+                    offset = Offset(0f, 2f),
+                    blurRadius = 4f,
+                ),
+            ),
+        )
     }
 }

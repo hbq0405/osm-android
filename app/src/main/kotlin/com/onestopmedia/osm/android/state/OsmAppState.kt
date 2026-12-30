@@ -5,6 +5,7 @@ import android.os.Build
 import androidx.compose.ui.graphics.Color
 import com.onestopmedia.osm.android.BuildConfig
 import com.onestopmedia.osm.android.service.MusicPlayerController
+import com.onestopmedia.osm.android.ui.home.HomeFeedController
 import com.onestopmedia.osm.core.model.*
 import com.onestopmedia.osm.core.network.HomeEventsStream
 import com.onestopmedia.osm.core.network.OsmApiClient
@@ -49,6 +50,7 @@ data class VideoPlaybackLaunch(
     val startPositionMs: Long? = null,
     val preselectedAudioIndex: Int? = null,
     val preselectedSubtitleIndex: Int? = null,
+    val preselectedSubtitleSelection: SubtitleSelection? = null,
 )
 
 data class AppUiState(
@@ -106,6 +108,8 @@ class OsmAppState(
         scope = coroutineScope,
         apiProvider = { _uiState.value.session?.api },
     )
+
+    val homeFeed = HomeFeedController(coroutineScope)
 
     private var sseJob: Job? = null
     private var ingestJob: Job? = null
@@ -277,6 +281,7 @@ class OsmAppState(
         ingestJob?.cancel()
         ingestCursor = null
         musicController.stopAndClear()
+        homeFeed.resetForSession(session.id)
 
         val pureBlack = prefsStore.pureBlackMode(session.scope)
         val lockedPrefs = prefsStore.lockedPreferences(session.scope)
@@ -323,6 +328,7 @@ class OsmAppState(
         sseJob?.cancel()
         ingestJob?.cancel()
         musicController.stopAndClear()
+        homeFeed.clear()
         coroutineScope.launch {
             current.api.logout()
         }
@@ -480,6 +486,7 @@ class OsmAppState(
         startPositionMs: Long? = null,
         preselectedAudioIndex: Int? = null,
         preselectedSubtitleIndex: Int? = null,
+        preselectedSubtitleSelection: SubtitleSelection? = null,
     ) {
         musicController.togglePlayPause().takeIf { musicController.state.value.isPlaying }
         _uiState.update {
@@ -490,6 +497,7 @@ class OsmAppState(
                     startPositionMs = startPositionMs,
                     preselectedAudioIndex = preselectedAudioIndex,
                     preselectedSubtitleIndex = preselectedSubtitleIndex,
+                    preselectedSubtitleSelection = preselectedSubtitleSelection,
                 ),
             )
         }

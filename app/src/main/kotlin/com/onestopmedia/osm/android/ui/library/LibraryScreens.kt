@@ -5,7 +5,9 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -16,6 +18,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -31,38 +34,62 @@ import kotlinx.coroutines.launch
 fun LibraryHubScreen(
     appState: OsmAppState,
     onOpenLibrary: (MediaItem) -> Unit,
+    onOpenLibraryGroup: (MediaItem) -> Unit,
     onOpenFavorites: () -> Unit,
     onOpenPhotos: (MediaItem) -> Unit,
     onOpenMusic: (MediaItem) -> Unit,
 ) {
     val ui by appState.uiState.collectAsState()
     val session = ui.session ?: return
-    val accent = LocalOsmTheme.current.accent
-
-    var views by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
-    var photoCounts by remember { mutableStateOf<Map<String, Int>>(emptyMap()) }
-    var loading by remember { mutableStateOf(true) }
-
-    LaunchedEffect(session.id, ui.homeRefreshRevision) {
-        loading = true
-        views = runCatching { session.api.fetchLibraryViews() }.getOrDefault(emptyList())
-        photoCounts = runCatching { session.api.fetchPhotoLibraryCounts() }.getOrDefault(emptyMap())
-        loading = false
+    val feed by appState.homeFeed.state.collectAsState()
+    val scope = rememberCoroutineScope()
+    val config = LocalConfiguration.current
+    val gridCells = remember(config.screenWidthDp) {
+        if (config.screenWidthDp >= 600) GridCells.Adaptive(minSize = 180.dp) else GridCells.Fixed(2)
     }
 
-    LazyColumn(
+    LaunchedEffect(session.id, ui.homeRefreshRevision) {
+        appState.homeFeed.syncForScreen(session, ui.homeRefreshRevision)
+    }
+
+    val librariesSection = feed.libraries
+    val views = librariesSection.items
+    val photoCounts = feed.photoCounts
+
+    fun openLibraryTarget(lib: MediaItem) {
+        val ct = lib.collectionType?.lowercase().orEmpty()
+        when {
+            lib.isLibraryGroup -> onOpenLibraryGroup(lib)
+            ct == "music" -> onOpenMusic(lib)
+            ct == "photos" -> onOpenPhotos(lib)
+            else -> onOpenLibrary(lib)
+        }
+    }
+
+    LazyVerticalGrid(
+        columns = gridCells,
         modifier = Modifier.fillMaxSize().statusBarsPadding(),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 128.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        item {
-            Text(
-                "媒体库",
-                style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
-                color = OsmTokens.TextPrimary,
-            )
+        item(key = "header", span = { GridItemSpan(maxLineSpan) }, contentType = "header") {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "媒体库",
+                    style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
+                    color = OsmTokens.TextPrimary,
+                    modifier = Modifier.weight(1f),
+                )
+                IconButton(onClick = { scope.launch { appState.homeFeed.loadLibraries(session) } }) {
+                    Icon(Icons.Rounded.Refresh, contentDescription = "刷新媒体库", tint = OsmTokens.TextSecondary)
+                }
+            }
         }
-        item {
+        item(key = "favorites", span = { GridItemSpan(maxLineSpan) }, contentType = "favorites") {
             OsmGlassSurface(
                 modifier = Modifier.fillMaxWidth().clickable(onClick = onOpenFavorites),
                 cornerRadius = 18.dp,
@@ -79,47 +106,149 @@ fun LibraryHubScreen(
                 }
             }
         }
-        if (loading) {
-            items(4) { OsmShimmerBox(modifier = Modifier.fillMaxWidth().height(72.dp), cornerRadius = 16.dp) }
-        } else {
-            items(views, key = { it.id }) { lib ->
-                val ct = lib.collectionType?.lowercase().orEmpty()
-                val icon = when (ct) {
-                    "movies" -> Icons.Rounded.Movie
-                    "tvshows" -> Icons.Rounded.Tv
-                    "music" -> Icons.Rounded.LibraryMusic
-                    "photos", "homevideos" -> Icons.Rounded.PhotoLibrary
-                    else -> Icons.Rounded.Folder
-                }
-                val photoCount = photoCounts[lib.id]
+        if (librariesSection.isLoadingFirst) {
+            items(4, contentType = { "placeholder" }) {
                 OsmGlassSurface(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable {
-                            when (ct) {
-                                "music" -> onOpenMusic(lib)
-                                "photos", "homevideos" -> onOpenPhotos(lib)
-                                else -> onOpenLibrary(lib)
+                    modifier = Modifier.fillMaxWidth().aspectRatio(16f / 9f),
+                    cornerRadius = 18.dp,
+                ) {}
+            }
+        } else if (views.isEmpty() && librariesSection.error != null) {
+            item(key = "error", span = { GridItemSpan(maxLineSpan) }, contentType = "error") {
+                OsmGlassSurface(modifier = Modifier.fillMaxWidth(), cornerRadius = 16.dp) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(20.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(librariesSection.error, color = OsmTokens.Crimson, style = MaterialTheme.typography.bodySmall)
+                        Button(onClick = { scope.launch { appState.homeFeed.loadLibraries(session) } }) { Text("重试") }
+                    }
+                }
+            }
+        } else {
+            items(views, key = { it.id }, contentType = { "library_card" }) { lib ->
+                val coverUrl = remember(lib.id, lib.resolvedPrimaryImageTag, session.resolvedEndpoint, session.accessToken) {
+                    PlaybackAddressResolver.itemImageUrl(
+                        lib,
+                        session.resolvedEndpoint,
+                        session.accessToken,
+                        imageType = "Primary",
+                        maxWidth = 640,
+                    )
+                }
+                OsmLibraryCard(
+                    library = lib,
+                    imageUrl = coverUrl,
+                    scope = session.scope,
+                    onClick = { openLibraryTarget(lib) },
+                    modifier = Modifier.fillMaxWidth(),
+                    cornerRadius = 18.dp,
+                    showItemCountBadge = true,
+                    countOverride = photoCounts[lib.id],
+                    maxSizePx = 640,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun LibraryGroupScreen(
+    appState: OsmAppState,
+    groupId: String,
+    groupTitle: String,
+    onBack: () -> Unit,
+    onOpenLibrary: (MediaItem) -> Unit,
+    onOpenLibraryGroup: (MediaItem) -> Unit,
+    onOpenPhotos: (MediaItem) -> Unit,
+    onOpenMusic: (MediaItem) -> Unit,
+) {
+    val ui by appState.uiState.collectAsState()
+    val session = ui.session ?: return
+    val feed by appState.homeFeed.state.collectAsState()
+    val config = LocalConfiguration.current
+    val gridCells = remember(config.screenWidthDp) {
+        if (config.screenWidthDp >= 600) GridCells.Adaptive(minSize = 180.dp) else GridCells.Fixed(2)
+    }
+
+    var children by remember(groupId) { mutableStateOf<List<MediaItem>>(emptyList()) }
+    var loading by remember(groupId) { mutableStateOf(true) }
+
+    LaunchedEffect(groupId, session.id, ui.homeRefreshRevision) {
+        loading = children.isEmpty()
+        val fetched = runCatching {
+            session.api.fetchLibraryItems(
+                parentId = groupId,
+                sortBy = "SortName",
+                sortOrder = "Ascending",
+                limit = 100,
+                recursive = false,
+            ).items
+        }.getOrNull()
+        if (fetched != null) {
+            children = fetched
+        }
+        loading = false
+    }
+
+    Column(modifier = Modifier.fillMaxSize().statusBarsPadding()) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            IconButton(onClick = onBack) {
+                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回", tint = OsmTokens.TextPrimary)
+            }
+            Text(
+                groupTitle,
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                color = OsmTokens.TextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (loading && children.isEmpty()) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(color = LocalOsmTheme.current.accent)
+            }
+        } else {
+            LazyVerticalGrid(
+                columns = gridCells,
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 120.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                items(children, key = { it.id }, contentType = { "library_card" }) { child ->
+                    val coverUrl = remember(child.id, child.resolvedPrimaryImageTag, session.resolvedEndpoint, session.accessToken) {
+                        PlaybackAddressResolver.itemImageUrl(
+                            child,
+                            session.resolvedEndpoint,
+                            session.accessToken,
+                            imageType = "Primary",
+                            maxWidth = 640,
+                        )
+                    }
+                    OsmLibraryCard(
+                        library = child,
+                        imageUrl = coverUrl,
+                        scope = session.scope,
+                        onClick = {
+                            val ct = child.collectionType?.lowercase().orEmpty()
+                            when {
+                                child.isLibraryGroup -> onOpenLibraryGroup(child)
+                                ct == "music" -> onOpenMusic(child)
+                                ct == "photos" -> onOpenPhotos(child)
+                                else -> onOpenLibrary(child)
                             }
                         },
-                    cornerRadius = 18.dp,
-                ) {
-                    Row(modifier = Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Icon(icon, contentDescription = null, tint = accent, modifier = Modifier.size(26.dp))
-                        Spacer(Modifier.width(14.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(lib.name, color = OsmTokens.TextPrimary, style = MaterialTheme.typography.titleMedium)
-                            val meta = buildList {
-                                if (ct.isNotBlank()) add(ct.uppercase())
-                                if (photoCount != null) add("$photoCount 张照片")
-                                else if ((lib.recursiveItemCount ?: 0) > 0) add("${lib.recursiveItemCount} 项")
-                            }.joinToString(" · ")
-                            if (meta.isNotBlank()) {
-                                Text(meta, color = OsmTokens.TextSecondary, style = MaterialTheme.typography.labelSmall)
-                            }
-                        }
-                        Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = OsmTokens.TextSecondary)
-                    }
+                        modifier = Modifier.fillMaxWidth(),
+                        cornerRadius = 18.dp,
+                        showItemCountBadge = true,
+                        countOverride = feed.photoCounts[child.id],
+                        maxSizePx = 640,
+                    )
                 }
             }
         }

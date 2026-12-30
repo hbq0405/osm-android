@@ -117,6 +117,7 @@ fun FullScreenPlayerScreen(
             startPositionMs = launch.startPositionMs,
             preselectedAudioIndex = launch.preselectedAudioIndex,
             preselectedSubtitleIndex = launch.preselectedSubtitleIndex,
+            preselectedSubtitleSelection = launch.preselectedSubtitleSelection,
         )
     }
 
@@ -145,6 +146,7 @@ fun FullScreenPlayerScreen(
                     useController = false
                     keepScreenOn = true
                     resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                    OsmSubtitleStyleHelper.applyTransparentStyle(subtitleView, pState.subtitleSizePercent)
                     playerSession.attachSubtitleView(subtitleView)
                 }
             },
