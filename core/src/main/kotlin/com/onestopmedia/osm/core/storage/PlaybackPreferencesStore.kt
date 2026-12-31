@@ -206,6 +206,22 @@ class PlaybackPreferencesStore(
         }
     }
 
+    // ==================== App Update Ignored Version (Device-Wide) ====================
+
+    fun ignoredUpdateVersionCode(): Int? =
+        storage.getString(scopedKey(OsmPreferenceScope.Global, "ignored_update_version_code"))
+            ?.toIntOrNull()
+            ?.takeIf { it > 0 }
+
+    fun setIgnoredUpdateVersionCode(versionCode: Int?) {
+        val key = scopedKey(OsmPreferenceScope.Global, "ignored_update_version_code")
+        if (versionCode == null || versionCode <= 0) {
+            storage.remove(key)
+        } else {
+            storage.putString(key, versionCode.toString())
+        }
+    }
+
     private fun scopedKey(scope: OsmPreferenceScope, name: String): String = "${scope.key}::$name"
 
     companion object {

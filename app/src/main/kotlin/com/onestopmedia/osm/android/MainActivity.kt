@@ -44,6 +44,7 @@ import com.onestopmedia.osm.android.ui.music.MusicLibraryScreen
 import com.onestopmedia.osm.android.ui.music.MusicMiniPlayerBar
 import com.onestopmedia.osm.android.ui.music.MusicNowPlayingSheet
 import com.onestopmedia.osm.android.ui.player.FullScreenPlayerScreen
+import com.onestopmedia.osm.android.ui.update.AppUpdateDialog
 import com.onestopmedia.osm.android.ui.webbridge.AdminWebBridgeScreen
 import com.onestopmedia.osm.core.network.OsmApiClient
 import com.onestopmedia.osm.designsystem.*
@@ -110,6 +111,9 @@ class MainActivity : ComponentActivity() {
                         }
                     }
 
+                    // Global OTA self-update dialog
+                    AppUpdateDialog(appState = appState)
+
                     // Global action notice toast banner
                     ui.actionNotice?.let { notice ->
                         OsmGlassSurface(
@@ -130,6 +134,13 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (::appState.isInitialized) {
+            appState.onHostResumed(this)
         }
     }
 
@@ -187,6 +198,10 @@ private fun OsmMainShell(
             OsmNavDestination("discover", "探索", Icons.Rounded.Explore),
             OsmNavDestination("profile", "我的", Icons.Rounded.Person),
         )
+    }
+
+    LaunchedEffect(Unit) {
+        appState.checkAppUpdateOnStartup()
     }
 
     val isTopLevelRoute = currentRoute in destinations.map { it.route }

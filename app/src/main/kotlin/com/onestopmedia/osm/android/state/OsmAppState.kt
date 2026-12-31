@@ -6,6 +6,7 @@ import androidx.compose.ui.graphics.Color
 import com.onestopmedia.osm.android.BuildConfig
 import com.onestopmedia.osm.android.service.MusicPlayerController
 import com.onestopmedia.osm.android.ui.home.HomeFeedController
+import com.onestopmedia.osm.android.update.OsmUpdateInstaller
 import com.onestopmedia.osm.core.model.*
 import com.onestopmedia.osm.core.network.HomeEventsStream
 import com.onestopmedia.osm.core.network.OsmApiClient
@@ -13,7 +14,9 @@ import com.onestopmedia.osm.core.network.OsmHomeEvent
 import com.onestopmedia.osm.core.storage.EncryptedPrefsStorage
 import com.onestopmedia.osm.core.storage.PlaybackPreferencesStore
 import com.onestopmedia.osm.core.storage.SecureSessionStore
+import com.onestopmedia.osm.core.update.OsmAppUpdater
 import com.onestopmedia.osm.designsystem.OsmTokens
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -25,6 +28,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.io.File
 import java.util.UUID
 
 data class ActiveSession(
@@ -53,6 +57,45 @@ data class VideoPlaybackLaunch(
     val preselectedSubtitleSelection: SubtitleSelection? = null,
 )
 
+enum class AppUpdatePhase {
+    Idle,
+    Checking,
+    Available,
+    Downloading,
+    Verifying,
+    AwaitingPermission,
+    ReadyToInstall,
+    UpToDate,
+    Error,
+}
+
+data class AppUpdateState(
+    val phase: AppUpdatePhase = AppUpdatePhase.Idle,
+    val release: AppUpdateRelease? = null,
+    val showDialog: Boolean = false,
+    val isManualCheck: Boolean = false,
+    val downloadedBytes: Long = 0L,
+    val totalBytes: Long = 0L,
+    val downloadedApkPath: String? = null,
+    val awaitingInstallPermission: Boolean = false,
+    val statusMessage: String? = null,
+    val errorMessage: String? = null,
+) {
+    val progressFraction: Float
+        get() = if (totalBytes > 0L) {
+            (downloadedBytes.toDouble() / totalBytes.toDouble()).toFloat().coerceIn(0f, 1f)
+        } else {
+            0f
+        }
+
+    val percent: Int
+        get() = if (totalBytes > 0L) {
+            ((downloadedBytes * 100L) / totalBytes).toInt().coerceIn(0, 100)
+        } else {
+            0
+        }
+}
+
 data class AppUiState(
     val isBootstrapping: Boolean = true,
     val session: ActiveSession? = null,
@@ -76,6 +119,7 @@ data class AppUiState(
     val showMusicNowPlaying: Boolean = false,
     val addAccountInitialServer: String? = null,
     val addAccountInitialUsername: String? = null,
+    val appUpdate: AppUpdateState = AppUpdateState(),
 ) {
     val isLoggedIn: Boolean get() = session != null
     val scope: OsmPreferenceScope get() = session?.scope ?: OsmPreferenceScope.Global
@@ -111,9 +155,13 @@ class OsmAppState(
     )
 
     val homeFeed = HomeFeedController(coroutineScope)
+    val appUpdater = OsmAppUpdater(userAgent = clientIdentity.userAgent)
 
     private var sseJob: Job? = null
     private var ingestJob: Job? = null
+    private var updateCheckJob: Job? = null
+    private var updateDownloadJob: Job? = null
+    private var startupUpdateChecked: Boolean = false
     private var ingestCursor: String? = null
     /** In-memory password for the current non-private login session (never persisted unless explicitly opted in). */
     private var inMemorySessionPassword: String? = null
@@ -672,6 +720,334 @@ class OsmAppState(
             if (_uiState.value.actionNotice == message) {
                 _uiState.update { it.copy(actionNotice = null) }
             }
+        }
+    }
+
+    // ==================== In-App OTA Self-Updater ====================
+
+    fun checkAppUpdateOnStartup() {
+        if (startupUpdateChecked) return
+        startupUpdateChecked = true
+        coroutineScope.launch {
+            val rel = runCatching {
+                appUpdater.checkForUpdate(BuildConfig.UPDATE_MANIFEST_URL)
+            }.getOrNull() ?: return@launch
+
+            val ignoredCode = prefsStore.ignoredUpdateVersionCode()
+            if (OsmAppUpdater.shouldPromptOnStartup(rel, BuildConfig.VERSION_CODE, ignoredCode)) {
+                val current = _uiState.value.appUpdate
+                if (current.phase == AppUpdatePhase.Downloading || current.phase == AppUpdatePhase.Verifying) {
+                    return@launch
+                }
+                val cleanVersion = rel.version.trim().removePrefix("v")
+                _uiState.update {
+                    it.copy(
+                        appUpdate = AppUpdateState(
+                            phase = AppUpdatePhase.Available,
+                            release = rel,
+                            showDialog = true,
+                            isManualCheck = false,
+                            totalBytes = rel.size,
+                            statusMessage = "发现新版本 v$cleanVersion（当前 v${BuildConfig.VERSION_NAME}）",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun checkAppUpdateManually() {
+        val existing = _uiState.value.appUpdate
+        if (existing.phase == AppUpdatePhase.Downloading || existing.phase == AppUpdatePhase.Verifying) {
+            if (existing.release != null) {
+                _uiState.update { it.copy(appUpdate = it.appUpdate.copy(showDialog = true, isManualCheck = true)) }
+            }
+            return
+        }
+        if (existing.phase == AppUpdatePhase.Checking) return
+
+        updateCheckJob?.cancel()
+        updateCheckJob = coroutineScope.launch {
+            _uiState.update {
+                it.copy(
+                    appUpdate = it.appUpdate.copy(
+                        phase = AppUpdatePhase.Checking,
+                        isManualCheck = true,
+                        statusMessage = "正在检查 GitHub Releases 更新…",
+                        errorMessage = null,
+                    ),
+                )
+            }
+            runCatching {
+                appUpdater.checkForUpdate(BuildConfig.UPDATE_MANIFEST_URL)
+            }.onSuccess { rel ->
+                val cleanVersion = rel.version.trim().removePrefix("v")
+                if (OsmAppUpdater.isUpdateAvailable(rel, BuildConfig.VERSION_CODE)) {
+                    _uiState.update {
+                        it.copy(
+                            appUpdate = AppUpdateState(
+                                phase = AppUpdatePhase.Available,
+                                release = rel,
+                                showDialog = true,
+                                isManualCheck = true,
+                                totalBytes = rel.size,
+                                statusMessage = "发现新版本 v$cleanVersion（${OsmUpdateInstaller.formatBytesMb(rel.size)}）",
+                            ),
+                        )
+                    }
+                } else {
+                    val msg = "当前已是最新版本 v${BuildConfig.VERSION_NAME}"
+                    _uiState.update {
+                        it.copy(
+                            appUpdate = AppUpdateState(
+                                phase = AppUpdatePhase.UpToDate,
+                                release = null,
+                                showDialog = false,
+                                isManualCheck = true,
+                                statusMessage = msg,
+                            ),
+                        )
+                    }
+                    showNotice(msg)
+                }
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                val msg = err.message?.takeIf { it.isNotBlank() } ?: "检查更新失败，请稍后重试"
+                _uiState.update {
+                    it.copy(
+                        appUpdate = it.appUpdate.copy(
+                            phase = AppUpdatePhase.Error,
+                            showDialog = false,
+                            isManualCheck = true,
+                            statusMessage = null,
+                            errorMessage = msg,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun openUpdateDialog() {
+        val current = _uiState.value.appUpdate
+        if (current.release != null) {
+            _uiState.update { it.copy(appUpdate = it.appUpdate.copy(showDialog = true, isManualCheck = true)) }
+        }
+    }
+
+    fun dismissUpdateDialog() {
+        val current = _uiState.value.appUpdate
+        if (current.phase == AppUpdatePhase.Downloading || current.phase == AppUpdatePhase.Verifying) {
+            return
+        }
+        _uiState.update { it.copy(appUpdate = it.appUpdate.copy(showDialog = false)) }
+    }
+
+    fun ignoreCurrentUpdateVersion() {
+        val release = _uiState.value.appUpdate.release ?: return
+        prefsStore.setIgnoredUpdateVersionCode(release.versionCode)
+        val cleanVersion = release.version.trim().removePrefix("v")
+        _uiState.update {
+            it.copy(
+                appUpdate = it.appUpdate.copy(
+                    showDialog = false,
+                    statusMessage = "已忽略版本 v$cleanVersion（可随时点击手动更新）",
+                ),
+            )
+        }
+        showNotice("已忽略 v$cleanVersion，后续可在「我的」手动更新")
+    }
+
+    fun startAppUpdateDownload(hostContext: Context = appContext) {
+        val release = _uiState.value.appUpdate.release ?: return
+        updateDownloadJob?.cancel()
+        updateDownloadJob = coroutineScope.launch {
+            _uiState.update {
+                it.copy(
+                    appUpdate = it.appUpdate.copy(
+                        phase = AppUpdatePhase.Downloading,
+                        showDialog = true,
+                        downloadedBytes = 0L,
+                        totalBytes = release.size,
+                        awaitingInstallPermission = false,
+                        statusMessage = "正在下载更新 0%",
+                        errorMessage = null,
+                    ),
+                )
+            }
+            try {
+                val apkFile = appUpdater.downloadApk(
+                    release = release,
+                    cacheDir = appContext.cacheDir,
+                    onProgress = { progress ->
+                        _uiState.update { state ->
+                            state.copy(
+                                appUpdate = state.appUpdate.copy(
+                                    phase = AppUpdatePhase.Downloading,
+                                    downloadedBytes = progress.downloadedBytes,
+                                    totalBytes = progress.totalBytes,
+                                    statusMessage = "正在下载更新 ${progress.percent}%",
+                                ),
+                            )
+                        }
+                    },
+                    verifyPackage = { file, rel ->
+                        _uiState.update { state ->
+                            state.copy(
+                                appUpdate = state.appUpdate.copy(
+                                    phase = AppUpdatePhase.Verifying,
+                                    downloadedBytes = rel.size,
+                                    totalBytes = rel.size,
+                                    statusMessage = "正在校验 SHA-256 与应用签名…",
+                                ),
+                            )
+                        }
+                        OsmUpdateInstaller.validateApkPackage(appContext, file, rel)
+                    },
+                )
+                triggerApkInstall(hostContext, apkFile, release)
+            } catch (_: CancellationException) {
+                _uiState.update { state ->
+                    state.copy(
+                        appUpdate = state.appUpdate.copy(
+                            phase = AppUpdatePhase.Available,
+                            downloadedBytes = 0L,
+                            totalBytes = release.size,
+                            statusMessage = "已取消下载",
+                            errorMessage = null,
+                        ),
+                    )
+                }
+            } catch (err: Exception) {
+                val msg = err.message?.takeIf { it.isNotBlank() } ?: "下载更新失败，请重试"
+                _uiState.update { state ->
+                    state.copy(
+                        appUpdate = state.appUpdate.copy(
+                            phase = AppUpdatePhase.Error,
+                            showDialog = true,
+                            awaitingInstallPermission = false,
+                            statusMessage = null,
+                            errorMessage = msg,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun cancelAppUpdateDownload() {
+        updateDownloadJob?.cancel()
+        updateDownloadJob = null
+    }
+
+    private fun triggerApkInstall(hostContext: Context, apkFile: File, release: AppUpdateRelease) {
+        if (!OsmUpdateInstaller.canRequestPackageInstalls(hostContext)) {
+            _uiState.update {
+                it.copy(
+                    appUpdate = it.appUpdate.copy(
+                        phase = AppUpdatePhase.AwaitingPermission,
+                        showDialog = true,
+                        downloadedBytes = release.size,
+                        totalBytes = release.size,
+                        downloadedApkPath = apkFile.absolutePath,
+                        awaitingInstallPermission = true,
+                        statusMessage = "请在系统设置中开启「允许安装未知应用」，授权后返回应用将自动继续安装。",
+                        errorMessage = null,
+                    ),
+                )
+            }
+            OsmUpdateInstaller.openUnknownSourcesSettings(hostContext).onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        appUpdate = it.appUpdate.copy(
+                            phase = AppUpdatePhase.Error,
+                            awaitingInstallPermission = false,
+                            errorMessage = "无法打开未知应用安装授权设置（${err.message ?: "设备不支持"}），请手动授权或通过浏览器下载安装。",
+                        ),
+                    )
+                }
+            }
+            return
+        }
+
+        _uiState.update {
+            it.copy(
+                appUpdate = it.appUpdate.copy(
+                    phase = AppUpdatePhase.ReadyToInstall,
+                    showDialog = true,
+                    downloadedBytes = release.size,
+                    totalBytes = release.size,
+                    downloadedApkPath = apkFile.absolutePath,
+                    awaitingInstallPermission = false,
+                    statusMessage = "校验通过，正在拉起系统安装器…",
+                    errorMessage = null,
+                ),
+            )
+        }
+        OsmUpdateInstaller.launchApkInstaller(hostContext, apkFile).onFailure { err ->
+            _uiState.update {
+                it.copy(
+                    appUpdate = it.appUpdate.copy(
+                        phase = AppUpdatePhase.Error,
+                        showDialog = true,
+                        errorMessage = "无法拉起系统安装器（${err.message ?: "未知错误"}），请尝试使用浏览器打开下载链接手动安装。",
+                    ),
+                )
+            }
+        }
+    }
+
+    fun retryPendingApkInstall(hostContext: Context) {
+        val state = _uiState.value.appUpdate
+        val release = state.release ?: return
+        val path = state.downloadedApkPath
+        val file = path?.let(::File)
+        if (file != null && file.isFile) {
+            triggerApkInstall(hostContext, file, release)
+        } else {
+            startAppUpdateDownload(hostContext)
+        }
+    }
+
+    fun onHostResumed(hostContext: Context) {
+        val state = _uiState.value.appUpdate
+        if (!state.awaitingInstallPermission) return
+
+        val release = state.release
+        val apkFile = state.downloadedApkPath?.let(::File)
+        if (OsmUpdateInstaller.canRequestPackageInstalls(hostContext)) {
+            if (release != null && apkFile != null && apkFile.isFile) {
+                triggerApkInstall(hostContext, apkFile, release)
+            } else {
+                _uiState.update {
+                    it.copy(
+                        appUpdate = it.appUpdate.copy(
+                            phase = AppUpdatePhase.Available,
+                            awaitingInstallPermission = false,
+                            downloadedApkPath = null,
+                            statusMessage = "安装包缓存已失效，请重新下载",
+                        ),
+                    )
+                }
+            }
+        } else {
+            _uiState.update {
+                it.copy(
+                    appUpdate = it.appUpdate.copy(
+                        phase = AppUpdatePhase.AwaitingPermission,
+                        awaitingInstallPermission = false,
+                        statusMessage = "尚未允许安装未知应用，请授权后点击「前往授权安装」重试。",
+                    ),
+                )
+            }
+            showNotice("尚未允许安装未知应用，授权后可继续安装")
+        }
+    }
+
+    fun openUpdateReleaseInBrowser(hostContext: Context) {
+        val release = _uiState.value.appUpdate.release ?: return
+        OsmUpdateInstaller.openReleaseUrlInBrowser(hostContext, release.url).onFailure {
+            showNotice("无法打开浏览器下载链接")
         }
     }
 }

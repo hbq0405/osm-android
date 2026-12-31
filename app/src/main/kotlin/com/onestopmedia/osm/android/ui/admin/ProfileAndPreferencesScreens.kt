@@ -19,10 +19,11 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.onestopmedia.osm.android.BuildConfig
+import com.onestopmedia.osm.android.state.AppUpdatePhase
 import com.onestopmedia.osm.android.state.OsmAppState
+import com.onestopmedia.osm.android.update.OsmUpdateInstaller
 import com.onestopmedia.osm.core.model.*
 import com.onestopmedia.osm.designsystem.*
-import kotlinx.coroutines.launch
 
 @Composable
 fun ProfileAndManageScreen(
@@ -33,14 +34,14 @@ fun ProfileAndManageScreen(
     val session = ui.session ?: return
     val accent = LocalOsmTheme.current.accent
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
 
     var sysUsage by remember { mutableStateOf<SystemResourceUsage?>(null) }
     var subOverview by remember { mutableStateOf<SubscriptionOverview?>(null) }
     var activeSessions by remember { mutableStateOf<List<ActivePlaybackSession>>(emptyList()) }
     var cacheBytes by remember { mutableLongStateOf(OsmImageLoaderFactory.diskCacheSizeBytes(context)) }
-    var updateStatus by remember { mutableStateOf<String?>(null) }
-    var checkingUpdate by remember { mutableStateOf(false) }
+    val appUpdate = ui.appUpdate
+    val isCheckingUpdate = appUpdate.phase == AppUpdatePhase.Checking
+    val isUpdating = appUpdate.phase == AppUpdatePhase.Downloading || appUpdate.phase == AppUpdatePhase.Verifying
 
     LaunchedEffect(session.id) {
         if (session.user.isAdministrator) {
@@ -186,20 +187,11 @@ fun ProfileAndManageScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable(enabled = !checkingUpdate) {
-                                checkingUpdate = true
-                                updateStatus = "正在检查 GitHub Releases 更新…"
-                                scope.launch {
-                                    runCatching { session.api.checkAppUpdate(BuildConfig.UPDATE_MANIFEST_URL) }
-                                        .onSuccess { rel ->
-                                            updateStatus = if (rel.versionCode > BuildConfig.VERSION_CODE) {
-                                                "发现新版本 v${rel.version}（当前 v${BuildConfig.VERSION_NAME}）"
-                                            } else {
-                                                "当前已是最新版本 v${BuildConfig.VERSION_NAME}"
-                                            }
-                                        }
-                                        .onFailure { updateStatus = it.message ?: "检查更新失败" }
-                                    checkingUpdate = false
+                            .clickable(enabled = !isCheckingUpdate) {
+                                if (isUpdating) {
+                                    appState.openUpdateDialog()
+                                } else {
+                                    appState.checkAppUpdateManually()
                                 }
                             }
                             .padding(16.dp),
@@ -207,13 +199,58 @@ fun ProfileAndManageScreen(
                     ) {
                         Icon(Icons.Rounded.SystemUpdate, contentDescription = null, tint = accent)
                         Spacer(Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text("检查应用更新 · v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})", color = OsmTokens.TextPrimary)
-                            if (!updateStatus.isNullOrBlank()) {
-                                Text(updateStatus!!, style = MaterialTheme.typography.labelSmall, color = accent)
+                            val subText = when {
+                                appUpdate.phase == AppUpdatePhase.Downloading ->
+                                    "正在下载更新 ${appUpdate.percent}%（${OsmUpdateInstaller.formatBytesMb(appUpdate.downloadedBytes)} / ${OsmUpdateInstaller.formatBytesMb(appUpdate.totalBytes)}）"
+                                appUpdate.phase == AppUpdatePhase.Verifying ->
+                                    "正在校验 SHA-256 与应用签名…"
+                                !appUpdate.errorMessage.isNullOrBlank() ->
+                                    appUpdate.errorMessage
+                                !appUpdate.statusMessage.isNullOrBlank() ->
+                                    appUpdate.statusMessage
+                                else -> null
+                            }
+                            if (!subText.isNullOrBlank()) {
+                                Text(
+                                    text = subText,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (!appUpdate.errorMessage.isNullOrBlank()) OsmTokens.Crimson else accent,
+                                )
+                            }
+                            if (appUpdate.phase == AppUpdatePhase.Downloading) {
+                                LinearProgressIndicator(
+                                    progress = { appUpdate.progressFraction },
+                                    modifier = Modifier.fillMaxWidth().height(4.dp),
+                                    color = accent,
+                                    trackColor = OsmTokens.SurfaceRaised,
+                                )
                             }
                         }
-                        if (checkingUpdate) CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = accent)
+                        Spacer(Modifier.width(8.dp))
+                        when {
+                            isCheckingUpdate || appUpdate.phase == AppUpdatePhase.Verifying -> {
+                                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = accent)
+                            }
+                            appUpdate.release != null -> {
+                                FilledTonalButton(
+                                    onClick = { appState.openUpdateDialog() },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                    shape = RoundedCornerShape(10.dp),
+                                ) {
+                                    Text(
+                                        when (appUpdate.phase) {
+                                            AppUpdatePhase.Downloading -> "查看进度"
+                                            AppUpdatePhase.ReadyToInstall -> "立即安装"
+                                            AppUpdatePhase.AwaitingPermission -> "去授权"
+                                            else -> "立即下载并安装"
+                                        },
+                                        style = MaterialTheme.typography.labelMedium,
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }

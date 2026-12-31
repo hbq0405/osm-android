@@ -899,42 +899,13 @@ class OsmApiClient(
     }
 
     suspend fun checkAppUpdate(manifestUrl: String): AppUpdateRelease {
-        if (!manifestUrl.startsWith("https://", ignoreCase = true)) {
-            throw OsmApiException.InvalidUrl(manifestUrl)
-        }
-        return withContext(Dispatchers.IO) {
-            var currentUrl = manifestUrl
-            var hops = 0
-            while (hops < 5) {
-                hops++
-                val req = Request.Builder()
-                    .url(currentUrl)
-                    .header("User-Agent", identity.userAgent)
-                    .header("Accept", "application/json")
-                    .build()
-                client.newCall(req).execute().use { resp ->
-                    if (resp.code in 300..399) {
-                        val loc = resp.header("Location")
-                            ?: throw OsmApiException.TransportError("更新地址跳转无效")
-                        val next = resp.request.url.resolve(loc)?.toString()
-                            ?: throw OsmApiException.InvalidUrl(loc)
-                        if (!next.startsWith("https://", ignoreCase = true)) {
-                            throw OsmApiException.UntrustedRedirect(next)
-                        }
-                        currentUrl = next
-                    } else if (resp.code == 404) {
-                        throw OsmApiException.HttpError(404, "发行仓库尚未提供正式版本")
-                    } else if (resp.code !in 200..299) {
-                        throw OsmApiException.HttpError(resp.code, "更新服务暂不可用")
-                    } else {
-                        val text = resp.body?.string().orEmpty()
-                        return@withContext runCatching {
-                            json.decodeFromString<AppUpdateRelease>(text)
-                        }.getOrElse { throw OsmApiException.DecodingError(it.message.orEmpty()) }
-                    }
-                }
-            }
-            throw OsmApiException.TransportError("更新服务跳转过多")
+        return try {
+            com.onestopmedia.osm.core.update.OsmAppUpdater(
+                userAgent = identity.userAgent,
+                client = client,
+            ).checkForUpdate(manifestUrl)
+        } catch (e: com.onestopmedia.osm.core.update.AppUpdateException) {
+            throw OsmApiException.TransportError(e.message ?: "检查更新失败")
         }
     }
 
