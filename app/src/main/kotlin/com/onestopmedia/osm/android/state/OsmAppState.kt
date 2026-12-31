@@ -59,6 +59,7 @@ data class AppUiState(
     val sessionNonce: Long = 0L,
     val savedServers: List<OsmSavedServer> = emptyList(),
     val savedAccounts: List<OsmSavedAccount> = emptyList(),
+    val savePasswordPreference: Boolean = false,
     val preferences: OsmClientPreferences? = null,
     val preferencesLocked: Boolean = false,
     val accentColor: Color = OsmTokens.Emerald,
@@ -114,21 +115,45 @@ class OsmAppState(
     private var sseJob: Job? = null
     private var ingestJob: Job? = null
     private var ingestCursor: String? = null
+    /** In-memory password for the current non-private login session (never persisted unless explicitly opted in). */
+    private var inMemorySessionPassword: String? = null
 
     fun bootstrap() {
         coroutineScope.launch {
             val servers = sessionStore.loadServers()
             val accounts = sessionStore.loadAccounts()
-            _uiState.update { it.copy(savedServers = servers, savedAccounts = accounts) }
+            val savePwdPref = sessionStore.savePasswordPreference()
+            _uiState.update {
+                it.copy(
+                    savedServers = servers,
+                    savedAccounts = accounts,
+                    savePasswordPreference = savePwdPref,
+                )
+            }
 
             val activeId = sessionStore.getActiveAccountId()
             val candidate = accounts.firstOrNull { it.id == activeId } ?: accounts.firstOrNull()
-            if (candidate != null && candidate.keepSignedIn) {
-                val token = sessionStore.getAccessToken(candidate.id)
-                if (!token.isNullOrBlank()) {
-                    val ok = runCatching { verifyAndActivate(candidate, token) }.getOrDefault(false)
-                    if (!ok) {
-                        _uiState.update { it.copy(authError = "上次会话已过期，请重新登录") }
+            if (candidate != null) {
+                if (candidate.privateAccount) {
+                    // Private accounts MUST always re-enter password on cold start; pre-fill server & username only.
+                    sessionStore.clearToken(candidate.id)
+                    sessionStore.clearPassword(candidate.id)
+                    if (activeId == candidate.id) {
+                        sessionStore.setActiveAccountId(null)
+                    }
+                    _uiState.update {
+                        it.copy(
+                            addAccountInitialServer = candidate.serverEntry,
+                            addAccountInitialUsername = candidate.username,
+                        )
+                    }
+                } else if (candidate.keepSignedIn) {
+                    val token = sessionStore.getAccessToken(candidate.id)
+                    if (!token.isNullOrBlank()) {
+                        val ok = runCatching { verifyAndActivate(candidate, token) }.getOrDefault(false)
+                        if (!ok) {
+                            _uiState.update { it.copy(authError = "上次会话已过期，请重新登录") }
+                        }
                     }
                 }
             }
@@ -156,6 +181,9 @@ class OsmAppState(
         val auth = api.authenticate(username.trim(), password)
         val resolved = api.currentEndpoint()
         val verifiedUser = runCatching { api.fetchCurrentUser() }.getOrDefault(auth.user)
+        val isPrivate = verifiedUser.privateAccount || auth.privateAccount
+        val effectiveKeepSignedIn = if (isPrivate) false else keepSignedIn
+        val effectiveSavePassword = if (isPrivate) false else savePassword
 
         val server = OsmSavedServer(
             serverEntry = normalizedEntry,
@@ -174,21 +202,27 @@ class OsmAppState(
             isAdministrator = verifiedUser.isAdministrator,
             canDiscover = verifiedUser.canDiscover,
             hasMusicLibrary = verifiedUser.hasMusicLibrary,
-            privateAccount = verifiedUser.privateAccount || auth.privateAccount,
-            keepSignedIn = keepSignedIn,
-            savePassword = savePassword,
+            privateAccount = isPrivate,
+            keepSignedIn = effectiveKeepSignedIn,
+            savePassword = effectiveSavePassword,
             lastUsedAtEpochMs = System.currentTimeMillis(),
         )
 
         val updatedServers = sessionStore.saveServer(server)
         val updatedAccounts = sessionStore.saveAccount(
             account = account,
-            accessToken = if (keepSignedIn) auth.accessToken else null,
-            password = if (savePassword) password else null,
+            accessToken = if (effectiveKeepSignedIn) auth.accessToken else null,
+            password = if (effectiveSavePassword) password else null,
         )
-        if (keepSignedIn) {
+        if (effectiveKeepSignedIn) {
             sessionStore.setActiveAccountId(account.id)
+        } else if (isPrivate) {
+            sessionStore.setActiveAccountId(null)
         }
+        if (!isPrivate && verifiedUser.isAdministrator) {
+            sessionStore.setSavePasswordPreference(effectiveSavePassword)
+        }
+        inMemorySessionPassword = if (isPrivate) null else password
 
         val session = ActiveSession(
             account = account,
@@ -198,15 +232,24 @@ class OsmAppState(
             accessToken = auth.accessToken,
         )
         commitSessionAtomically(session, updatedServers, updatedAccounts)
+        if (isPrivate && (keepSignedIn || savePassword)) {
+            showNotice("私密账号已保存用户名，每次登录需重新输入密码")
+        }
         session
     }
 
     /**
      * Atomic account switch: probes & validates target `/api/tv/Users/Me` BEFORE replacing current session.
+     * Private accounts ALWAYS require password re-entry (auto-filling server & username).
      * If target token expired and password was explicitly saved, attempts re-auth once.
      * On failure, current session remains untouched (zero cross-account leak).
      */
     suspend fun switchAccount(target: OsmSavedAccount): Result<Unit> = runCatching {
+        if (target.privateAccount) {
+            openAddAccountModal(serverUrl = target.serverEntry, username = target.username)
+            showNotice("私密账号「${target.username}」每次登录需重新输入密码")
+            return@runCatching
+        }
         val token = sessionStore.getAccessToken(target.id)
         val savedPwd = if (target.savePassword) sessionStore.getSavedPassword(target.id) else null
         if (!token.isNullOrBlank()) {
@@ -230,7 +273,68 @@ class OsmAppState(
         throw IllegalStateException("账号「${target.username}」凭证已失效，请重新登录")
     }
 
+    /**
+     * Updates the explicit "保存密码" preference for the current non-private account (e.g. Administrator).
+     * - Turning OFF immediately deletes any stored encrypted password.
+     * - Turning ON persists the encrypted password if available in memory or supplied via `explicitPassword`.
+     * Returns `false` if turning ON requires prompting the user to enter their password.
+     */
+    fun updateCurrentAccountSavePassword(enabled: Boolean, explicitPassword: String? = null): Boolean {
+        val current = _uiState.value.session ?: return false
+        if (current.account.privateAccount) {
+            showNotice("私密账号禁止保存密码")
+            return false
+        }
+        if (!enabled) {
+            sessionStore.setSavePasswordPreference(false)
+            val updatedAccounts = sessionStore.updateAccountSavePassword(
+                accountId = current.account.id,
+                savePassword = false,
+                password = null,
+            )
+            val updatedAccount = updatedAccounts.firstOrNull { it.id == current.account.id }
+                ?: current.account.copy(savePassword = false)
+            _uiState.update {
+                it.copy(
+                    session = current.copy(account = updatedAccount),
+                    savedAccounts = updatedAccounts,
+                    savePasswordPreference = false,
+                )
+            }
+            showNotice("已关闭保存密码并清除已存储密码")
+            return true
+        }
+        val pwdToSave = explicitPassword?.takeIf { it.isNotEmpty() }
+            ?: inMemorySessionPassword?.takeIf { it.isNotEmpty() }
+            ?: sessionStore.getSavedPassword(current.account.id)?.takeIf { it.isNotEmpty() }
+            ?: return false
+
+        inMemorySessionPassword = pwdToSave
+        sessionStore.setSavePasswordPreference(true)
+        val updatedAccounts = sessionStore.updateAccountSavePassword(
+            accountId = current.account.id,
+            savePassword = true,
+            password = pwdToSave,
+        )
+        val updatedAccount = updatedAccounts.firstOrNull { it.id == current.account.id }
+            ?: current.account.copy(savePassword = true)
+        _uiState.update {
+            it.copy(
+                session = current.copy(account = updatedAccount),
+                savedAccounts = updatedAccounts,
+                savePasswordPreference = true,
+            )
+        }
+        showNotice("已开启保存密码（Android Keystore 加密存储）")
+        return true
+    }
+
     private suspend fun verifyAndActivate(account: OsmSavedAccount, token: String): Boolean {
+        if (account.privateAccount) {
+            sessionStore.clearToken(account.id)
+            sessionStore.clearPassword(account.id)
+            return false
+        }
         val api = OsmApiClient(
             serverEntry = account.serverEntry,
             identity = clientIdentity,
@@ -241,6 +345,15 @@ class OsmAppState(
             api.updateSession(token, account.userId, account.serverId)
         }
         val user = runCatching { api.fetchCurrentUser() }.getOrNull() ?: return false
+        if (user.privateAccount) {
+            // Server flipped this account to private: strip persisted credentials & force re-login.
+            sessionStore.saveAccount(
+                account = account.copy(privateAccount = true, keepSignedIn = false, savePassword = false),
+                accessToken = null,
+                password = null,
+            )
+            return false
+        }
         if (user.id.isNotBlank() && account.userId.isNotBlank() && user.id != account.userId) {
             return false
         }
@@ -251,6 +364,7 @@ class OsmAppState(
             isAdministrator = user.isAdministrator,
             canDiscover = user.canDiscover,
             hasMusicLibrary = user.hasMusicLibrary,
+            privateAccount = false,
             lastUsedAtEpochMs = System.currentTimeMillis(),
         )
         val updatedAccounts = sessionStore.saveAccount(
@@ -304,6 +418,7 @@ class OsmAppState(
                 sessionNonce = it.sessionNonce + 1,
                 savedServers = servers,
                 savedAccounts = accounts,
+                savePasswordPreference = sessionStore.savePasswordPreference(),
                 preferences = lockedPrefs,
                 preferencesLocked = lockedPrefs != null,
                 pureBlackMode = pureBlack,
@@ -311,6 +426,8 @@ class OsmAppState(
                 authError = null,
                 showAccountSwitcher = false,
                 showAddAccountSheet = false,
+                addAccountInitialServer = null,
+                addAccountInitialUsername = null,
                 activeWebBridge = null,
                 activeVideoLaunch = null,
                 homeRefreshRevision = it.homeRefreshRevision + 1,
@@ -325,6 +442,7 @@ class OsmAppState(
 
     fun signOutCurrent() {
         val current = _uiState.value.session ?: return
+        inMemorySessionPassword = null
         sseJob?.cancel()
         ingestJob?.cancel()
         musicController.stopAndClear()
@@ -333,6 +451,9 @@ class OsmAppState(
             current.api.logout()
         }
         sessionStore.clearToken(current.account.id)
+        if (current.account.privateAccount) {
+            sessionStore.clearPassword(current.account.id)
+        }
         sessionStore.setActiveAccountId(null)
         _uiState.update {
             it.copy(
@@ -342,6 +463,8 @@ class OsmAppState(
                 activeVideoLaunch = null,
                 activeWebBridge = null,
                 showAccountSwitcher = false,
+                addAccountInitialServer = current.account.serverEntry,
+                addAccountInitialUsername = current.account.username,
             )
         }
     }

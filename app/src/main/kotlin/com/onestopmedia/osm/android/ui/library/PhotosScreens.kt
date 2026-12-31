@@ -62,7 +62,7 @@ fun PhotosLibraryScreen(
     var places by remember { mutableStateOf<List<PhotoPlace>>(emptyList()) }
     var filterMonth by remember { mutableStateOf<PhotoTimelineMonth?>(null) }
     var filterPerson by remember { mutableStateOf<PhotoPerson?>(null) }
-    var filterPlace by remember { mutableStateOf<String?>(null) }
+    var filterPlace by remember { mutableStateOf<PhotoPlace?>(null) }
     var loading by remember { mutableStateOf(true) }
     var viewerStartIndex by remember { mutableStateOf<Int?>(null) }
 
@@ -75,7 +75,9 @@ fun PhotosLibraryScreen(
                     session.api.fetchPhotos(
                         libraryId = libraryId,
                         personId = filterPerson?.id,
-                        place = filterPlace,
+                        country = filterPlace?.country,
+                        admin1 = filterPlace?.admin1,
+                        place = filterPlace?.city ?: filterPlace?.name?.takeIf { it.isNotBlank() },
                         dateFrom = range?.first,
                         dateTo = range?.second,
                         limit = 120,
@@ -83,13 +85,13 @@ fun PhotosLibraryScreen(
                 }.getOrDefault(emptyList())
             }
             PhotoTab.Timeline -> {
-                timeline = runCatching { session.api.fetchPhotoTimeline(libraryId).months }.getOrDefault(emptyList())
+                timeline = runCatching { session.api.fetchPhotoTimeline(libraryId).resolvedMonths }.getOrDefault(emptyList())
             }
             PhotoTab.People -> {
-                people = runCatching { session.api.fetchPhotoPeople(libraryId).people }.getOrDefault(emptyList())
+                people = runCatching { session.api.fetchPhotoPeople(libraryId).resolvedPeople }.getOrDefault(emptyList())
             }
             PhotoTab.Places -> {
-                places = runCatching { session.api.fetchPhotoPlaces(libraryId).places }.getOrDefault(emptyList())
+                places = runCatching { session.api.fetchPhotoPlaces(libraryId).resolvedPlaces }.getOrDefault(emptyList())
             }
         }
         loading = false
@@ -115,7 +117,7 @@ fun PhotosLibraryScreen(
             }
             Column(modifier = Modifier.weight(1f)) {
                 Text(title, style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold), color = OsmTokens.TextPrimary)
-                val activeSub = filterMonth?.month ?: filterPerson?.name ?: filterPlace
+                val activeSub = filterMonth?.month ?: filterPerson?.displayName ?: filterPlace?.displayTitle
                 if (!activeSub.isNullOrBlank()) {
                     Text(activeSub, style = MaterialTheme.typography.labelSmall, color = accent)
                 }
@@ -159,11 +161,11 @@ fun PhotosLibraryScreen(
                 ) {
                     itemsIndexed(photos, key = { _, p -> p.id }) { idx, photo ->
                         val url = PlaybackAddressResolver.photoImageUrl(
-                            photo.id,
-                            session.resolvedEndpoint,
-                            session.accessToken,
-                            original = false,
-                            maxWidth = 360,
+                            photoId = photo.id,
+                            serverEndpoint = session.resolvedEndpoint,
+                            accessToken = session.accessToken,
+                            userId = session.user.id,
+                            size = "small",
                         )
                         OsmRemoteImage(
                             url = url,
@@ -194,13 +196,20 @@ fun PhotosLibraryScreen(
                         ) {
                             Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
                                 val cover = month.coverAssetId?.let {
-                                    PlaybackAddressResolver.photoImageUrl(it, session.resolvedEndpoint, session.accessToken, false, 240)
+                                    PlaybackAddressResolver.photoImageUrl(
+                                        photoId = it,
+                                        serverEndpoint = session.resolvedEndpoint,
+                                        accessToken = session.accessToken,
+                                        userId = session.user.id,
+                                        size = "small",
+                                    )
                                 }
                                 OsmRemoteImage(
                                     url = cover,
                                     scope = session.scope,
                                     contentDescription = month.month,
                                     modifier = Modifier.size(56.dp).clip(RoundedCornerShape(10.dp)),
+                                    maxSizePx = 240,
                                 )
                                 Spacer(Modifier.width(12.dp))
                                 Column(modifier = Modifier.weight(1f)) {
@@ -215,7 +224,7 @@ fun PhotosLibraryScreen(
 
                 PhotoTab.People -> LazyVerticalGrid(
                     columns = GridCells.Adaptive(116.dp),
-                    contentPadding = PaddingValues(16.dp),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 120.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
@@ -229,30 +238,35 @@ fun PhotosLibraryScreen(
                             },
                             horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
-                            val cover = person.coverAssetId?.let {
-                                PlaybackAddressResolver.photoImageUrl(it, session.resolvedEndpoint, session.accessToken, false, 300)
-                            }
+                            val cover = PlaybackAddressResolver.photoPersonAvatarUrl(
+                                person = person,
+                                serverEndpoint = session.resolvedEndpoint,
+                                accessToken = session.accessToken,
+                                userId = session.user.id,
+                            )
                             OsmRemoteImage(
                                 url = cover,
                                 scope = session.scope,
-                                contentDescription = person.name,
+                                contentDescription = person.displayName,
+                                placeholderIcon = Icons.Rounded.Person,
                                 modifier = Modifier.size(96.dp).clip(RoundedCornerShape(48.dp)),
+                                maxSizePx = 280,
                             )
                             Spacer(Modifier.height(6.dp))
-                            Text(person.name.ifBlank { "未命名人物" }, color = OsmTokens.TextPrimary, style = MaterialTheme.typography.bodySmall)
+                            Text(person.displayName, color = OsmTokens.TextPrimary, style = MaterialTheme.typography.bodySmall)
                             Text("${person.photoCount} 张", color = OsmTokens.TextSecondary, style = MaterialTheme.typography.labelSmall)
                         }
                     }
                 }
 
                 PhotoTab.Places -> LazyColumn(
-                    contentPadding = PaddingValues(16.dp),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 120.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    items(places, key = { it.name }) { place ->
+                    items(places, key = { "${it.country.orEmpty()}|${it.admin1.orEmpty()}|${it.city.orEmpty()}|${it.name}" }) { place ->
                         OsmGlassSurface(
                             modifier = Modifier.fillMaxWidth().clickable {
-                                filterPlace = place.city ?: place.name
+                                filterPlace = place
                                 filterMonth = null
                                 filterPerson = null
                                 activeTab = PhotoTab.All
@@ -260,11 +274,32 @@ fun PhotosLibraryScreen(
                             cornerRadius = 16.dp,
                         ) {
                             Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Icon(Icons.Rounded.LocationOn, contentDescription = null, tint = accent)
+                                val cover = place.coverAssetId?.let {
+                                    PlaybackAddressResolver.photoImageUrl(
+                                        photoId = it,
+                                        serverEndpoint = session.resolvedEndpoint,
+                                        accessToken = session.accessToken,
+                                        userId = session.user.id,
+                                        size = "small",
+                                    )
+                                }
+                                if (cover != null) {
+                                    OsmRemoteImage(
+                                        url = cover,
+                                        scope = session.scope,
+                                        contentDescription = place.displayTitle,
+                                        placeholderIcon = Icons.Rounded.LocationOn,
+                                        modifier = Modifier.size(52.dp).clip(RoundedCornerShape(10.dp)),
+                                        maxSizePx = 240,
+                                    )
+                                } else {
+                                    Icon(Icons.Rounded.LocationOn, contentDescription = null, tint = accent)
+                                }
                                 Spacer(Modifier.width(12.dp))
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text(place.name, color = OsmTokens.TextPrimary, fontWeight = FontWeight.SemiBold)
-                                    Text("${place.count} 张照片", color = OsmTokens.TextSecondary, style = MaterialTheme.typography.labelSmall)
+                                    Text(place.displayTitle, color = OsmTokens.TextPrimary, fontWeight = FontWeight.SemiBold)
+                                    val sub = listOfNotNull(place.displaySubtitle, "${place.count} 张照片").joinToString(" · ")
+                                    Text(sub, color = OsmTokens.TextSecondary, style = MaterialTheme.typography.labelSmall)
                                 }
                                 Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = OsmTokens.TextSecondary)
                             }
@@ -311,17 +346,18 @@ fun PhotoFullScreenViewer(
             val asset = photos[page]
             var scale by remember(page) { mutableFloatStateOf(1f) }
             val url = PlaybackAddressResolver.photoImageUrl(
-                asset.id,
-                session.resolvedEndpoint,
-                session.accessToken,
-                original = useOriginal,
-                maxWidth = 1920,
+                photoId = asset.id,
+                serverEndpoint = session.resolvedEndpoint,
+                accessToken = session.accessToken,
+                userId = session.user.id,
+                size = if (useOriginal) "original" else "preview",
             )
             OsmRemoteImage(
                 url = url,
                 scope = session.scope,
                 contentDescription = asset.displayFilename,
                 contentScale = ContentScale.Fit,
+                maxSizePx = if (useOriginal) null else 1600,
                 modifier = Modifier
                     .fillMaxSize()
                     .pointerInput(page) {

@@ -172,12 +172,14 @@ class OsmPlayerSession(
                 val danmakuOn = danmakuPref?.enabled ?: prefsStore.danmakuSwitch(scope).isOn
                 prefsStore.setDanmakuSwitch(scope, DanmakuSwitch(danmakuOn, isSynced = danmakuPref != null))
 
-                // Neighboring episodes for seamless binge watching (even inside PiP)
+                // Neighboring episodes & parent series metadata (for title logo matching Web `Player.vue`)
+                var parentSeries: MediaItem? = null
                 nextEpisodeItem = if (detail.type.equals("Episode", ignoreCase = true)) {
                     runCatching { api.fetchNextEpisode(detail.id) }.getOrNull()
                 } else null
                 prevEpisodeItem = null
                 if (detail.type.equals("Episode", ignoreCase = true) && !detail.seriesId.isNullOrBlank()) {
+                    parentSeries = runCatching { api.fetchItemDetail(detail.seriesId!!) }.getOrNull()
                     val eps = runCatching { api.fetchEpisodes(detail.seriesId!!, detail.seasonId, 0, 200).items }.getOrDefault(emptyList())
                     val idx = eps.indexOfFirst { it.id == detail.id }
                     if (idx > 0) prevEpisodeItem = eps[idx - 1]
@@ -186,6 +188,7 @@ class OsmPlayerSession(
                 _state.update {
                     it.copy(
                         item = detail,
+                        seriesItem = parentSeries,
                         mediaSources = sources,
                         activeSource = activeSource,
                         playSessionId = info.playSessionId,

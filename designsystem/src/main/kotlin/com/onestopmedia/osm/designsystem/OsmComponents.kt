@@ -18,25 +18,38 @@ import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.PlatformTextStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import coil3.compose.AsyncImage
+import coil3.request.CachePolicy
+import coil3.request.ImageRequest
+import coil3.request.crossfade
+import coil3.size.Precision
 import com.onestopmedia.osm.core.model.MediaItem
 import com.onestopmedia.osm.core.model.MediaRating
 import com.onestopmedia.osm.core.model.OsmPreferenceScope
 import com.onestopmedia.osm.core.model.RatingSource
+import com.onestopmedia.osm.core.network.OsmImageCacheKey
 
 @Composable
 fun OsmShimmerBox(
@@ -146,6 +159,13 @@ fun OsmSectionHeader(
 private val CardShape14 = RoundedCornerShape(14.dp)
 private val CardShape16 = RoundedCornerShape(16.dp)
 private val BadgeShape8 = RoundedCornerShape(8.dp)
+private val PosterRatingsScrim = Brush.verticalGradient(
+    colorStops = arrayOf(
+        0.0f to Color.Transparent,
+        0.35f to Color.Black.copy(alpha = 0.56f),
+        1.0f to Color.Black.copy(alpha = 0.88f),
+    ),
+)
 private val ResumeBottomScrim = Brush.verticalGradient(
     colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.72f)),
 )
@@ -160,6 +180,7 @@ private val LibraryFallbackBrush = Brush.linearGradient(
     colors = listOf(OsmTokens.SurfaceRaised, OsmTokens.Surface),
 )
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun OsmPosterCard(
     item: MediaItem,
@@ -172,6 +193,15 @@ fun OsmPosterCard(
     badgeText: String? = null,
 ) {
     val accent = LocalOsmTheme.current.accent
+    val ratings = remember(
+        item.doubanRating,
+        item.imdbRating,
+        item.tmdbRating,
+        item.communityRating,
+        item.criticRating,
+    ) { item.ratings }
+    val showProgress = item.playbackProgressFraction > 0.01f && item.userData?.played != true
+
     Column(
         modifier = modifier
             .width(width)
@@ -192,24 +222,6 @@ fun OsmPosterCard(
                 modifier = Modifier.fillMaxSize(),
                 maxSizePx = 360,
             )
-            val topRating = item.ratings.firstOrNull()
-            if (topRating != null) {
-                Surface(
-                    color = Color.Black.copy(alpha = 0.68f),
-                    shape = BadgeShape8,
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(6.dp),
-                ) {
-                    Text(
-                        text = topRating.text,
-                        color = OsmTokens.Amber,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                    )
-                }
-            }
             val unplayed = item.userData?.unplayedItemCount
             val label = badgeText ?: when {
                 item.userData?.played == true -> "已看"
@@ -233,7 +245,46 @@ fun OsmPosterCard(
                     )
                 }
             }
-            if (item.playbackProgressFraction > 0.01f && item.userData?.played != true) {
+            if (ratings.isNotEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .background(PosterRatingsScrim)
+                        .padding(
+                            start = 6.dp,
+                            end = 6.dp,
+                            top = 12.dp,
+                            bottom = if (showProgress) 7.dp else 5.dp,
+                        ),
+                ) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        ratings.forEach { rating ->
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.5.dp),
+                            ) {
+                                OsmRatingBadgeIcon(source = rating.source, iconHeight = 10.dp)
+                                Text(
+                                    text = rating.text,
+                                    color = Color.White,
+                                    fontSize = 9.5.sp,
+                                    lineHeight = 10.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    style = TextStyle(platformStyle = PlatformTextStyle(includeFontPadding = false)),
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            if (showProgress) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
@@ -473,6 +524,84 @@ fun OsmLibraryCard(
     }
 }
 
+/**
+ * Renders all 4 rating source icons (Douban, IMDb, TMDb, Fresh/Rotten Tomato) at a strictly
+ * identical height (`iconHeight`), matching Web `MediaRatings.vue` / `MediaExternalLinks.vue`.
+ */
+@Composable
+fun OsmRatingBadgeIcon(
+    source: RatingSource,
+    iconHeight: Dp = 16.dp,
+    modifier: Modifier = Modifier,
+) {
+    val density = LocalDensity.current
+    val corner = remember(iconHeight) { RoundedCornerShape((iconHeight * 0.22f).coerceAtLeast(2.dp)) }
+    when (source) {
+        RatingSource.Douban -> {
+            val fontSizeSp = with(density) { (iconHeight * 0.66f).toSp() }
+            Box(
+                modifier = modifier
+                    .size(iconHeight)
+                    .clip(corner)
+                    .background(Color(0xFF00A86B)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = "豆",
+                    color = Color.White,
+                    fontWeight = FontWeight.Black,
+                    fontSize = fontSizeSp,
+                    lineHeight = fontSizeSp,
+                    style = TextStyle(platformStyle = PlatformTextStyle(includeFontPadding = false)),
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
+        }
+        RatingSource.Imdb -> {
+            val fontSizeSp = with(density) { (iconHeight * 0.56f).toSp() }
+            Box(
+                modifier = modifier
+                    .height(iconHeight)
+                    .width(iconHeight * 1.65f)
+                    .clip(corner)
+                    .background(Color(0xFFF5C518)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = "IMDb",
+                    color = Color(0xFF171717),
+                    fontWeight = FontWeight.ExtraBold,
+                    fontSize = fontSizeSp,
+                    lineHeight = fontSizeSp,
+                    letterSpacing = (-0.3).sp,
+                    style = TextStyle(platformStyle = PlatformTextStyle(includeFontPadding = false)),
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
+        }
+        RatingSource.Tmdb -> Image(
+            painter = painterResource(R.drawable.ic_rating_tmdb),
+            contentDescription = source.label,
+            contentScale = ContentScale.Fit,
+            modifier = modifier.height(iconHeight),
+        )
+        RatingSource.FreshTomato -> Image(
+            painter = painterResource(R.drawable.ic_rating_fresh_tomato),
+            contentDescription = source.label,
+            contentScale = ContentScale.Fit,
+            modifier = modifier.size(iconHeight),
+        )
+        RatingSource.RottenTomato -> Image(
+            painter = painterResource(R.drawable.ic_rating_rotten_tomato),
+            contentDescription = source.label,
+            contentScale = ContentScale.Fit,
+            modifier = modifier.size(iconHeight),
+        )
+    }
+}
+
 @Composable
 fun OsmRatingChip(rating: MediaRating, modifier: Modifier = Modifier) {
     Surface(
@@ -483,42 +612,153 @@ fun OsmRatingChip(rating: MediaRating, modifier: Modifier = Modifier) {
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
             horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
-            when (rating.source) {
-                RatingSource.Tmdb -> Image(
-                    painter = painterResource(R.drawable.ic_rating_tmdb),
-                    contentDescription = rating.source.label,
-                    modifier = Modifier.size(14.dp),
-                )
-                RatingSource.FreshTomato -> Image(
-                    painter = painterResource(R.drawable.ic_rating_fresh_tomato),
-                    contentDescription = rating.source.label,
-                    modifier = Modifier.size(14.dp),
-                )
-                RatingSource.RottenTomato -> Image(
-                    painter = painterResource(R.drawable.ic_rating_rotten_tomato),
-                    contentDescription = rating.source.label,
-                    modifier = Modifier.size(14.dp),
-                )
-                RatingSource.Douban -> Text(
-                    text = "豆",
-                    color = Color(0xFF42BD56),
-                    fontWeight = FontWeight.Black,
-                    fontSize = 11.sp,
-                )
-                RatingSource.Imdb -> Text(
-                    text = "IMDb",
-                    color = Color(0xFFF5C518),
-                    fontWeight = FontWeight.Black,
-                    fontSize = 10.sp,
-                )
-            }
+            OsmRatingBadgeIcon(source = rating.source, iconHeight = 16.dp)
             Text(
                 text = rating.text,
                 color = OsmTokens.TextPrimary,
-                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                style = MaterialTheme.typography.labelMedium.copy(
+                    fontWeight = FontWeight.Bold,
+                    platformStyle = PlatformTextStyle(includeFontPadding = false),
+                ),
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+    }
+}
+
+/**
+ * Web-aligned title Logo renderer (`DetailTitle.vue` / `HomeHero.vue` / `Player.vue`).
+ * Keeps fallback text visible while the logo image is decoding to prevent layout flicker,
+ * then smoothly swaps to the logo (or displays logo + `inlineText` when `keepText == true`).
+ */
+@Composable
+fun OsmTitleLogo(
+    logoUrl: String?,
+    title: String,
+    scope: OsmPreferenceScope,
+    textStyle: TextStyle,
+    modifier: Modifier = Modifier,
+    textColor: Color = Color.White,
+    maxLogoHeight: Dp = 52.dp,
+    maxLogoWidth: Dp = 240.dp,
+    keepText: Boolean = false,
+    inlineText: String? = null,
+    maxLines: Int = 2,
+) {
+    val context = LocalContext.current
+    val imageLoader = remember(context) { OsmImageLoaderFactory.get(context) }
+
+    if (logoUrl.isNullOrBlank()) {
+        Text(
+            text = title,
+            style = textStyle,
+            color = textColor,
+            maxLines = maxLines,
+            overflow = TextOverflow.Ellipsis,
+            modifier = modifier,
+        )
+        return
+    }
+
+    var logoLoaded by remember(logoUrl) { mutableStateOf(false) }
+    var logoFailed by remember(logoUrl) { mutableStateOf(false) }
+
+    val cacheKey = remember(logoUrl, scope) { OsmImageCacheKey.make(logoUrl, scope) }
+    val request = remember(logoUrl, cacheKey) {
+        ImageRequest.Builder(context)
+            .data(logoUrl)
+            .apply {
+                if (cacheKey != null) {
+                    memoryCacheKey(cacheKey)
+                    diskCacheKey(cacheKey)
+                } else {
+                    memoryCachePolicy(CachePolicy.DISABLED)
+                    diskCachePolicy(CachePolicy.DISABLED)
+                }
+                size(720, 360)
+                precision(Precision.INEXACT)
+            }
+            .crossfade(140)
+            .build()
+    }
+
+    if (logoFailed) {
+        Text(
+            text = title,
+            style = textStyle,
+            color = textColor,
+            maxLines = maxLines,
+            overflow = TextOverflow.Ellipsis,
+            modifier = modifier,
+        )
+        return
+    }
+
+    if (keepText) {
+        Box(modifier = modifier, contentAlignment = Alignment.CenterStart) {
+            if (!logoLoaded) {
+                Text(
+                    text = title,
+                    style = textStyle,
+                    color = textColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.alpha(if (logoLoaded) 1f else 0f),
+            ) {
+                AsyncImage(
+                    model = request,
+                    imageLoader = imageLoader,
+                    contentDescription = title,
+                    contentScale = ContentScale.Fit,
+                    alignment = Alignment.CenterStart,
+                    onSuccess = { logoLoaded = true },
+                    onError = { logoFailed = true },
+                    modifier = Modifier
+                        .heightIn(max = maxLogoHeight)
+                        .widthIn(max = maxLogoWidth),
+                )
+                val trailing = inlineText?.takeIf { it.isNotBlank() } ?: title
+                Text(
+                    text = trailing,
+                    style = textStyle,
+                    color = textColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    } else {
+        Box(modifier = modifier, contentAlignment = Alignment.CenterStart) {
+            if (!logoLoaded) {
+                Text(
+                    text = title,
+                    style = textStyle,
+                    color = textColor,
+                    maxLines = maxLines,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            AsyncImage(
+                model = request,
+                imageLoader = imageLoader,
+                contentDescription = title,
+                contentScale = ContentScale.Fit,
+                alignment = Alignment.CenterStart,
+                onSuccess = { logoLoaded = true },
+                onError = { logoFailed = true },
+                modifier = Modifier
+                    .heightIn(max = maxLogoHeight)
+                    .widthIn(max = maxLogoWidth)
+                    .alpha(if (logoLoaded) 1f else 0f),
             )
         }
     }

@@ -8,35 +8,72 @@ import java.util.Locale
 // ==================== Music Models ====================
 
 @Serializable
+data class MusicArtistImage(
+    @SerialName("ItemId") val itemId: String = "",
+    @SerialName("Tag") val tag: String = "",
+    @SerialName("Index") val index: Int = 0,
+)
+
+@Serializable
 data class MusicGroup(
     @SerialName("Key") val key: String = "",
+    @SerialName("Kind") val kind: String = "albums",
     @SerialName("Name") val name: String = "",
     @SerialName("Subtitle") val subtitle: String? = null,
+    @SerialName("Artist") val artist: String? = null,
+    @SerialName("ArtistKey") val artistKey: String? = null,
+    @SerialName("Count") val count: Int = 0,
+    @SerialName("VideoCount") val videoCount: Int = 0,
     @SerialName("ItemCount") val itemCount: Int = 0,
+    @SerialName("Category") val category: String? = null,
+    @SerialName("ArtworkHash") val artworkHash: String? = null,
+    @SerialName("ArtistImage") val artistImage: MusicArtistImage? = null,
+    @SerialName("Id") val representativeItemId: String? = null,
+    @SerialName("PrimaryImageTag") val primaryImageTag: String? = null,
+    @SerialName("ImageTags") val imageTags: Map<String, String>? = null,
     @SerialName("CoverItemId") val coverItemId: String? = null,
     @SerialName("CoverImageTag") val coverImageTag: String? = null,
     @SerialName("IsFolder") val isFolder: Boolean = false,
     @SerialName("Editable") val editable: Boolean = false,
-)
+) {
+    val resolvedCount: Int get() = if (count > 0) count else itemCount
+    val resolvedSubtitle: String?
+        get() = subtitle?.takeIf { it.isNotBlank() }
+            ?: artist?.takeIf { it.isNotBlank() }
+            ?: resolvedCount.takeIf { it > 0 }?.let { "$it 首" }
+}
 
 @Serializable
 data class MusicRecommendedResponse(
+    @SerialName("Latest") val latest: List<MusicGroup> = emptyList(),
+    @SerialName("Recent") val recent: List<MediaItem> = emptyList(),
     @SerialName("Frequent") val frequent: List<MediaItem> = emptyList(),
     @SerialName("RecentAlbums") val recentAlbums: List<MusicGroup> = emptyList(),
     @SerialName("RecentTracks") val recentTracks: List<MediaItem> = emptyList(),
     @SerialName("Playlists") val playlists: List<MusicGroup> = emptyList(),
-)
+    @SerialName("TotalRecordCount") val totalRecordCount: Int = 0,
+) {
+    val resolvedLatestAlbums: List<MusicGroup> get() = latest.ifEmpty { recentAlbums }
+    val resolvedRecentTracks: List<MediaItem> get() = recent.ifEmpty { recentTracks }
+}
 
 @Serializable
 data class MusicGroupsResponse(
     @SerialName("Items") val items: List<MusicGroup> = emptyList(),
+    @SerialName("Playlists") val playlists: List<MusicGroup> = emptyList(),
+    @SerialName("Folders") val folders: List<MusicGroup> = emptyList(),
     @SerialName("TotalRecordCount") val totalRecordCount: Int = 0,
     @SerialName("StartIndex") val startIndex: Int = 0,
-)
+) {
+    val resolvedPlaylists: List<MusicGroup> get() = playlists.ifEmpty { items }
+    val resolvedFolders: List<MusicGroup> get() = folders.ifEmpty { items }
+}
 
 @Serializable
 data class MusicTracksResponse(
     @SerialName("Items") val items: List<MediaItem> = emptyList(),
+    @SerialName("Folders") val folders: List<MusicGroup> = emptyList(),
+    @SerialName("Videos") val videos: List<MediaItem> = emptyList(),
     @SerialName("TotalRecordCount") val totalRecordCount: Int = 0,
     @SerialName("StartIndex") val startIndex: Int = 0,
 )
@@ -45,8 +82,9 @@ data class MusicTrackQuery(
     val parentId: String = "",
     val tab: String = "songs",
     val key: String? = null,
-    val sortBy: String = "SortName",
-    val sortOrder: String = "Ascending",
+    val sortBy: String = "DateCreated",
+    val sortOrder: String = "Descending",
+    val shuffleSeed: String? = null,
 )
 
 @Serializable
@@ -232,35 +270,66 @@ data class PhotoTimelineMonth(
 
 @Serializable
 data class PhotoTimelineResponse(
+    val items: List<PhotoTimelineMonth> = emptyList(),
     val months: List<PhotoTimelineMonth> = emptyList(),
-)
+) {
+    val resolvedMonths: List<PhotoTimelineMonth> get() = items.ifEmpty { months }
+}
 
 @Serializable
 data class PhotoPerson(
     val id: Int,
+    @SerialName("library_id") val libraryId: Int? = null,
     val name: String = "",
     @SerialName("photo_count") val photoCount: Int = 0,
     @SerialName("cover_asset_id") val coverAssetId: Int? = null,
-)
+    @SerialName("cover_face_id") val coverFaceId: Int? = null,
+    @SerialName("is_hidden") val isHidden: Boolean = false,
+) {
+    val displayName: String get() = name.ifBlank { "未命名 #$id" }
+}
 
 @Serializable
 data class PhotoPeopleResponse(
+    val items: List<PhotoPerson> = emptyList(),
     val people: List<PhotoPerson> = emptyList(),
-)
+    val total: Int = 0,
+) {
+    val resolvedPeople: List<PhotoPerson> get() = items.ifEmpty { people }
+}
 
 @Serializable
 data class PhotoPlace(
     val name: String = "",
     val country: String? = null,
+    val admin1: String? = null,
     val city: String? = null,
     val count: Int = 0,
     @SerialName("cover_asset_id") val coverAssetId: Int? = null,
-)
+    val lat: Double? = null,
+    val lon: Double? = null,
+) {
+    val displayTitle: String
+        get() = city?.takeIf { it.isNotBlank() }
+            ?: name.takeIf { it.isNotBlank() }
+            ?: admin1?.takeIf { it.isNotBlank() }
+            ?: country?.takeIf { it.isNotBlank() }
+            ?: "未知地点"
+
+    val displaySubtitle: String
+        get() = listOfNotNull(country, admin1)
+            .filter { it.isNotBlank() && it != displayTitle }
+            .distinct()
+            .joinToString(" · ")
+}
 
 @Serializable
 data class PhotoPlacesResponse(
+    val cities: List<PhotoPlace> = emptyList(),
     val places: List<PhotoPlace> = emptyList(),
-)
+) {
+    val resolvedPlaces: List<PhotoPlace> get() = cities.ifEmpty { places }
+}
 
 // ==================== Discovery, Cloud Resources, Admin & Update Models ====================
 

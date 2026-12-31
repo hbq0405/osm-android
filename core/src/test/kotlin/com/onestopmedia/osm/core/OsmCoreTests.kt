@@ -419,4 +419,281 @@ class OsmCoreTests {
         assertEquals(choice, store.subtitleChoice(scopeA, "series-1"))
         assertNull(store.subtitleChoice(scopeB, "series-1"))
     }
+
+    @Test
+    fun secureSessionStore_enforcesAdminSavePasswordAndPrivateAccountRules() {
+        val store = SecureSessionStore(InMemoryKeyValueStorage())
+        assertFalse("savePasswordPreference must default to false", store.savePasswordPreference())
+
+        // 1. Normal account without savePassword
+        val normal = OsmSavedAccount(
+            serverEntry = "https://osm.example.com",
+            serverId = "s1",
+            serverName = "Home",
+            userId = "u-normal",
+            username = "alice",
+            isAdministrator = false,
+            privateAccount = false,
+            keepSignedIn = true,
+            savePassword = false,
+        )
+        store.saveAccount(normal, accessToken = "tok-normal", password = "ignored-password")
+        assertEquals("tok-normal", store.getAccessToken(normal.id))
+        assertNull("Password must not be stored when savePassword is false", store.getSavedPassword(normal.id))
+
+        // 2. Admin account: default OFF -> opt-in ON -> toggle OFF clears stored password immediately
+        val admin = OsmSavedAccount(
+            serverEntry = "https://osm.example.com",
+            serverId = "s1",
+            serverName = "Home",
+            userId = "u-admin",
+            username = "admin",
+            isAdministrator = true,
+            privateAccount = false,
+            keepSignedIn = true,
+            savePassword = false,
+        )
+        store.saveAccount(admin, accessToken = "tok-admin", password = null)
+        assertNull(store.getSavedPassword(admin.id))
+        store.setSavePasswordPreference(true)
+        assertTrue(store.savePasswordPreference())
+        store.updateAccountSavePassword(admin.id, savePassword = true, password = "admin-secret")
+        assertEquals("admin-secret", store.getSavedPassword(admin.id))
+        assertTrue(store.loadAccounts().first { it.id == admin.id }.savePassword)
+
+        store.updateAccountSavePassword(admin.id, savePassword = false, password = null)
+        store.setSavePasswordPreference(false)
+        assertNull("Toggling Save Password OFF must immediately clear password", store.getSavedPassword(admin.id))
+        assertFalse(store.loadAccounts().first { it.id == admin.id }.savePassword)
+        assertFalse(store.savePasswordPreference())
+
+        // 3. Private account: MAY save username metadata, MUST NEVER persist token, password, or activeAccountId
+        val priv = OsmSavedAccount(
+            serverEntry = "https://osm.example.com",
+            serverId = "s1",
+            serverName = "Home",
+            userId = "u-private",
+            username = "secret-user",
+            isAdministrator = true,
+            privateAccount = true,
+            keepSignedIn = true,
+            savePassword = true,
+        )
+        val saved = store.saveAccount(priv, accessToken = "tok-priv", password = "priv-password")
+        val persistedPriv = saved.first { it.id == priv.id }
+        assertEquals("secret-user", persistedPriv.username)
+        assertTrue(persistedPriv.privateAccount)
+        assertFalse("Private account must force keepSignedIn=false", persistedPriv.keepSignedIn)
+        assertFalse("Private account must force savePassword=false", persistedPriv.savePassword)
+        assertNull("Private account must never persist access token", store.getAccessToken(priv.id))
+        assertNull("Private account must never persist password", store.getSavedPassword(priv.id))
+
+        store.setActiveAccountId(priv.id)
+        assertNull("Private account must never be persisted as active auto-login account", store.getActiveAccountId())
+
+        store.updateAccountSavePassword(priv.id, savePassword = true, password = "forced-password")
+        assertNull("Private account must reject updateAccountSavePassword", store.getSavedPassword(priv.id))
+    }
+
+    @Test
+    fun libraryFacetsAndItems_supportsTagsAndStudiosCompaniesFilters() = runTest {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val base = server.url("").toString().trimEnd('/')
+            val api = OsmApiClient(serverEntry = base, accessToken = "tok-1", userId = "u1")
+
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """
+                    {
+                      "Genres": ["科幻", "剧情"],
+                      "Tags": ["赛博朋克", "时间循环"],
+                      "Studios": ["Netflix", "A24", "HBO"],
+                      "Years": ["2025", "2024"]
+                    }
+                    """.trimIndent(),
+                ),
+            )
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """{"Items":[{"Id":"m1","Name":"黑镜","Type":"Series"}],"TotalRecordCount":1}""",
+                ),
+            )
+
+            val facets = api.fetchLibraryFacets("lib-1")
+            assertEquals(listOf("科幻", "剧情"), facets.genres)
+            assertEquals(listOf("赛博朋克", "时间循环"), facets.tags)
+            assertEquals(listOf("Netflix", "A24", "HBO"), facets.resolvedStudios)
+            assertEquals(listOf("2025", "2024"), facets.years)
+            val facetReq = server.takeRequest()
+            assertTrue("Expected /Items/Filters, got ${facetReq.path}", facetReq.path?.startsWith("/Items/Filters?") == true)
+
+            val page = api.fetchLibraryItems(
+                parentId = "lib-1",
+                filter = LibraryFilter(
+                    tags = setOf("赛博朋克"),
+                    studios = setOf("Netflix", "A24"),
+                ),
+            )
+            assertEquals(1, page.items.size)
+            val itemsReq = server.takeRequest()
+            val reqUrl = itemsReq.requestUrl!!
+            assertEquals("赛博朋克", reqUrl.queryParameter("Tags"))
+            val studiosParam = reqUrl.queryParameter("Studios").orEmpty().split(",").toSet()
+            assertEquals(setOf("Netflix", "A24"), studiosParam)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun musicRecommendedAndSort_decodesGoPayloadAndDefaultsToDateCreatedDescending() = runTest {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val base = server.url("").toString().trimEnd('/')
+            val api = OsmApiClient(serverEntry = base, accessToken = "tok-m", userId = "u1")
+
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """
+                    {
+                      "Latest": [
+                        {"Key": "alb-1", "Name": "夜曲", "Artist": "周杰伦", "Count": 12, "ArtworkHash": "hash-abc", "Id": "track-1"}
+                      ],
+                      "Recent": [
+                        {"Id": "track-2", "Name": "晴天", "Type": "Audio"}
+                      ],
+                      "Frequent": [
+                        {"Id": "track-3", "Name": "稻香", "Type": "Audio"}
+                      ]
+                    }
+                    """.trimIndent(),
+                ),
+            )
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """{"Items":[{"Key":"alb-1","Name":"夜曲","Count":12,"ArtworkHash":"hash-abc"}],"TotalRecordCount":1}""",
+                ),
+            )
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """{"Items":[{"Id":"track-2","Name":"晴天","Type":"Audio"}],"TotalRecordCount":1}""",
+                ),
+            )
+
+            val rec = api.fetchMusicRecommended("music-lib")
+            assertEquals(1, rec.resolvedLatestAlbums.size)
+            val latestAlbum = rec.resolvedLatestAlbums.first()
+            assertEquals("夜曲", latestAlbum.name)
+            assertEquals(12, latestAlbum.resolvedCount)
+            assertEquals("周杰伦", latestAlbum.resolvedSubtitle)
+            assertEquals(listOf("track-2"), rec.resolvedRecentTracks.map { it.id })
+            assertEquals(listOf("track-3"), rec.frequent.map { it.id })
+            assertEquals(
+                "$base/api/image_proxy?cache=hash-abc&maxWidth=320",
+                PlaybackAddressResolver.musicArtworkUrl(latestAlbum, base, "tok-m", maxWidth = 320),
+            )
+            server.takeRequest()
+
+            api.fetchMusicGroups(parentId = "music-lib", tab = "albums")
+            val grpUrl = server.takeRequest().requestUrl!!
+            assertEquals("DateCreated", grpUrl.queryParameter("SortBy"))
+            assertEquals("Descending", grpUrl.queryParameter("SortOrder"))
+
+            api.fetchMusicTracks(MusicTrackQuery(parentId = "music-lib", tab = "songs"))
+            val trkUrl = server.takeRequest().requestUrl!!
+            assertEquals("DateCreated", trkUrl.queryParameter("SortBy"))
+            assertEquals("Descending", trkUrl.queryParameter("SortOrder"))
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun ratingsAndTitleLogo_matchWebRules() {
+        val json = Json { ignoreUnknownKeys = true; isLenient = true; coerceInputValues = true }
+        val itemWithLogo = json.decodeFromString<MediaItem>(
+            """
+            {
+              "Id": "mov-1",
+              "Name": "盗梦空间",
+              "Type": "Movie",
+              "DoubanRating": 9.4,
+              "IMDbRating": 8.8,
+              "CommunityRating": 8.4,
+              "CriticRating": 87,
+              "UseLogoAsTitle": true,
+              "ImageTags": {"Logo": "logo-tag-1"}
+            }
+            """.trimIndent(),
+        )
+        assertEquals(
+            listOf(RatingSource.Douban, RatingSource.Imdb, RatingSource.Tmdb, RatingSource.FreshTomato),
+            itemWithLogo.ratings.map { it.source },
+        )
+        assertEquals(listOf("9.4", "8.8", "8.4", "87%"), itemWithLogo.ratings.map { it.text })
+
+        val detailLogo = PlaybackAddressResolver.detailTitleLogoUrl(itemWithLogo, "https://osm.example.com", "tok")
+        assertTrue(detailLogo?.contains("/api/tv/Items/mov-1/Images/Logo") == true)
+        assertNotNull(PlaybackAddressResolver.heroTitleLogoUrl(itemWithLogo, "https://osm.example.com", "tok"))
+
+        val itemWithoutLogoFlag = itemWithLogo.copy(useLogoAsTitle = false)
+        assertNull("detailTitleLogoUrl must be null when UseLogoAsTitle=false", PlaybackAddressResolver.detailTitleLogoUrl(itemWithoutLogoFlag, "https://osm.example.com", "tok"))
+        assertNull("heroTitleLogoUrl must be null when UseLogoAsTitle=false", PlaybackAddressResolver.heroTitleLogoUrl(itemWithoutLogoFlag, "https://osm.example.com", "tok"))
+
+        val itemDefaultFlag = itemWithLogo.copy(useLogoAsTitle = null)
+        assertNull("detailTitleLogoUrl strictly requires UseLogoAsTitle=true (matching Web api.js)", PlaybackAddressResolver.detailTitleLogoUrl(itemDefaultFlag, "https://osm.example.com", "tok"))
+        assertNotNull("heroTitleLogoUrl allows logo when UseLogoAsTitle is unset", PlaybackAddressResolver.heroTitleLogoUrl(itemDefaultFlag, "https://osm.example.com", "tok"))
+    }
+
+    @Test
+    fun photoUrlsAndModels_matchGoBackendRoutesAndShapes() = runTest {
+        val base = "https://osm.example.com"
+        val thumbUrl = PlaybackAddressResolver.photoImageUrl(42, base, "tok-p", userId = "u1", size = "small")
+        assertEquals("https://osm.example.com/api/tv/Users/u1/Photos/42/Image?size=small&api_key=tok-p", thumbUrl)
+        val previewUrl = PlaybackAddressResolver.photoImageUrl(42, base, "tok-p", userId = "u1", size = "preview")
+        assertEquals("https://osm.example.com/api/tv/Users/u1/Photos/42/Image?size=preview&api_key=tok-p", previewUrl)
+        val origUrl = PlaybackAddressResolver.photoImageUrl(42, base, "tok-p", userId = "u1", size = "original")
+        assertEquals("https://osm.example.com/api/tv/Users/u1/Photos/42/Image?size=original&api_key=tok-p", origUrl)
+        assertFalse("Must never generate broken /Thumb path", thumbUrl?.contains("/Thumb") == true)
+
+        val faceUrl = PlaybackAddressResolver.photoFaceThumbUrl(99, base, "tok-p", userId = "u1")
+        assertEquals("https://osm.example.com/api/tv/Users/u1/Photos/Faces/99/Thumb?api_key=tok-p", faceUrl)
+
+        val personWithFace = PhotoPerson(id = 1, name = "Alice", coverAssetId = 42, coverFaceId = 99)
+        assertEquals(faceUrl, PlaybackAddressResolver.photoPersonAvatarUrl(personWithFace, base, "tok-p", userId = "u1"))
+        val personFallback = PhotoPerson(id = 2, name = "", coverAssetId = 42, coverFaceId = null)
+        assertEquals(thumbUrl, PlaybackAddressResolver.photoPersonAvatarUrl(personFallback, base, "tok-p", userId = "u1"))
+
+        val server = MockWebServer()
+        server.start()
+        try {
+            val srvBase = server.url("").toString().trimEnd('/')
+            val api = OsmApiClient(serverEntry = srvBase, accessToken = "tok-p", userId = "u1")
+
+            server.enqueue(MockResponse().setResponseCode(200).setBody("""{"items":[{"month":"2026-03","count":18,"cover_asset_id":42}]}"""))
+            server.enqueue(MockResponse().setResponseCode(200).setBody("""{"items":[{"id":7,"name":"小明","photo_count":12,"cover_asset_id":42,"cover_face_id":99}]}"""))
+            server.enqueue(MockResponse().setResponseCode(200).setBody("""{"cities":[{"country":"中国","admin1":"浙江省","city":"杭州市","count":25,"cover_asset_id":42}]}"""))
+
+            val timeline = api.fetchPhotoTimeline(libraryId = 3)
+            assertEquals(1, timeline.resolvedMonths.size)
+            assertEquals("2026-03", timeline.resolvedMonths.first().month)
+            assertTrue(server.takeRequest().path?.startsWith("/api/tv/Users/u1/Photos/Timeline") == true)
+
+            val people = api.fetchPhotoPeople(libraryId = 3)
+            assertEquals(1, people.resolvedPeople.size)
+            assertEquals(99, people.resolvedPeople.first().coverFaceId)
+            assertTrue(server.takeRequest().path?.startsWith("/api/tv/Users/u1/Photos/People") == true)
+
+            val places = api.fetchPhotoPlaces(libraryId = 3)
+            assertEquals(1, places.resolvedPlaces.size)
+            assertEquals("杭州市", places.resolvedPlaces.first().displayTitle)
+            assertEquals("中国 · 浙江省", places.resolvedPlaces.first().displaySubtitle)
+            assertTrue(server.takeRequest().path?.startsWith("/api/tv/Users/u1/Photos/Places") == true)
+        } finally {
+            server.shutdown()
+        }
+    }
 }

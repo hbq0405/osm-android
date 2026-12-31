@@ -93,7 +93,11 @@ class MainActivity : ComponentActivity() {
                                 Text("正在连接 OSM 媒体中心…", color = OsmTokens.TextSecondary)
                             }
                         }
-                        !ui.isLoggedIn -> LoginScreen(appState = appState)
+                        !ui.isLoggedIn -> LoginScreen(
+                            appState = appState,
+                            initialServerUrl = ui.addAccountInitialServer,
+                            initialUsername = ui.addAccountInitialUsername,
+                        )
                         else -> key(ui.sessionNonce) {
                             OsmMainShell(
                                 appState = appState,

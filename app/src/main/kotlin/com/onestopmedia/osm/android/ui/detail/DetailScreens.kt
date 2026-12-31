@@ -38,6 +38,7 @@ private val DetailBackdropScrim = Brush.verticalGradient(
     listOf(Color.Black.copy(alpha = 0.35f), Color.Transparent, OsmTokens.Canvas),
 )
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun MediaDetailScreen(
     appState: OsmAppState,
@@ -223,10 +224,22 @@ fun MediaDetailScreen(
                         .padding(horizontal = 16.dp, vertical = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Text(
-                        detail.name,
-                        style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
-                        color = OsmTokens.TextPrimary,
+                    val detailLogoUrl = remember(detail.id, detail.useLogoAsTitle, detail.imageTags, session.resolvedEndpoint, session.accessToken) {
+                        PlaybackAddressResolver.detailTitleLogoUrl(
+                            item = detail,
+                            serverEndpoint = session.resolvedEndpoint,
+                            accessToken = session.accessToken,
+                            maxWidth = 720,
+                        )
+                    }
+                    OsmTitleLogo(
+                        logoUrl = detailLogoUrl,
+                        title = detail.name,
+                        scope = session.scope,
+                        textStyle = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
+                        textColor = OsmTokens.TextPrimary,
+                        maxLogoHeight = 56.dp,
+                        maxLogoWidth = 260.dp,
                     )
                     val meta = buildList {
                         detail.productionYear?.let { add(it.toString()) }
@@ -238,7 +251,10 @@ fun MediaDetailScreen(
                         Text(meta, style = MaterialTheme.typography.bodySmall, color = OsmTokens.TextSecondary)
                     }
                     if (detail.ratings.isNotEmpty()) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
                             detail.ratings.forEach { OsmRatingChip(it) }
                         }
                     }

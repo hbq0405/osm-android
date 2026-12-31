@@ -246,12 +246,23 @@ fun HomeScreen(
                                     } else {
                                         item.name
                                     }
-                                    Text(
-                                        text = displayTitle,
-                                        style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
-                                        color = Color.White,
+                                    val heroLogoUrl = remember(item.id, item.useLogoAsTitle, item.imageTags, session.resolvedEndpoint, session.accessToken) {
+                                        PlaybackAddressResolver.heroTitleLogoUrl(
+                                            item = item,
+                                            serverEndpoint = session.resolvedEndpoint,
+                                            accessToken = session.accessToken,
+                                            maxWidth = 720,
+                                        )
+                                    }
+                                    OsmTitleLogo(
+                                        logoUrl = heroLogoUrl,
+                                        title = displayTitle,
+                                        scope = session.scope,
+                                        textStyle = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                                        textColor = Color.White,
+                                        maxLogoHeight = 46.dp,
+                                        maxLogoWidth = 220.dp,
                                         maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
                                     )
                                     val metaLine = remember(item.id, item.genres, item.productionYear, item.episodeCodeLabel) {
                                         buildList {
@@ -497,13 +508,13 @@ fun HomeScreen(
                                 is HomeLatestItem.Photo -> {
                                     HomePhotoCard(
                                         photo = latestItem.photo,
-                                        imageUrl = remember(latestItem.photo.id, session.resolvedEndpoint, session.accessToken) {
+                                        imageUrl = remember(latestItem.photo.id, session.resolvedEndpoint, session.accessToken, session.user.id) {
                                             PlaybackAddressResolver.photoImageUrl(
                                                 photoId = latestItem.photo.id,
                                                 serverEndpoint = session.resolvedEndpoint,
                                                 accessToken = session.accessToken,
-                                                original = false,
-                                                maxWidth = 360,
+                                                userId = session.user.id,
+                                                size = "small",
                                             )
                                         },
                                         scope = session.scope,
@@ -679,7 +690,7 @@ private fun HomeMusicAlbumCard(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
-        val sub = album.subtitle?.takeIf { it.isNotBlank() } ?: if (album.itemCount > 0) "${album.itemCount} 首" else ""
+        val sub = album.resolvedSubtitle ?: if (album.resolvedCount > 0) "${album.resolvedCount} 首" else ""
         if (sub.isNotBlank()) {
             Text(
                 text = sub,

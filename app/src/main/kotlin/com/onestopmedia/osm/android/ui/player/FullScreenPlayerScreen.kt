@@ -44,8 +44,10 @@ import androidx.media3.ui.PlayerView
 import com.onestopmedia.osm.android.state.OsmAppState
 import com.onestopmedia.osm.android.state.VideoPlaybackLaunch
 import com.onestopmedia.osm.core.model.*
+import com.onestopmedia.osm.core.network.PlaybackAddressResolver
 import com.onestopmedia.osm.designsystem.LocalOsmTheme
 import com.onestopmedia.osm.designsystem.OsmGlassSurface
+import com.onestopmedia.osm.designsystem.OsmTitleLogo
 import com.onestopmedia.osm.designsystem.OsmTokens
 import com.onestopmedia.osm.player.*
 import kotlinx.coroutines.delay
@@ -385,11 +387,45 @@ fun FullScreenPlayerScreen(
                     IconButton(onClick = onClose) {
                         Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回", tint = Color.White)
                     }
-                    Column(modifier = Modifier.weight(1f)) {
-                        val title = pState.item?.let {
+                    Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                        val currentItem = pState.item
+                        val isEpisode = currentItem?.type.equals("Episode", ignoreCase = true)
+                        val title = currentItem?.let {
                             listOfNotNull(it.seriesName, it.episodeCodeLabel, it.name).joinToString(" · ")
                         } ?: "正在加载…"
-                        Text(title, color = Color.White, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        val episodeInlineText = currentItem?.let {
+                            listOfNotNull(it.episodeCodeLabel, it.name).joinToString(" · ").ifBlank { it.name }
+                        }
+                        val playerLogoUrl = remember(
+                            currentItem?.id,
+                            currentItem?.useLogoAsTitle,
+                            currentItem?.imageTags,
+                            pState.seriesItem?.id,
+                            pState.seriesItem?.useLogoAsTitle,
+                            pState.seriesItem?.imageTags,
+                            session.resolvedEndpoint,
+                            session.accessToken,
+                        ) {
+                            val logoSource = if (isEpisode) pState.seriesItem else currentItem
+                            PlaybackAddressResolver.detailTitleLogoUrl(
+                                item = logoSource,
+                                serverEndpoint = session.resolvedEndpoint,
+                                accessToken = session.accessToken,
+                                maxWidth = 540,
+                            )
+                        }
+                        OsmTitleLogo(
+                            logoUrl = playerLogoUrl,
+                            title = title,
+                            scope = session.scope,
+                            textStyle = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                            textColor = Color.White,
+                            maxLogoHeight = 30.dp,
+                            maxLogoWidth = if (isEpisode) 150.dp else 200.dp,
+                            keepText = isEpisode,
+                            inlineText = episodeInlineText,
+                            maxLines = 1,
+                        )
                     }
                     IconButton(onClick = { playerSession.toggleDiagnosticHud(!pState.showDiagnosticHud) }) {
                         Icon(Icons.Rounded.Speed, contentDescription = "诊断 HUD", tint = if (pState.showDiagnosticHud) accent else Color.White)

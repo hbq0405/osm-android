@@ -324,8 +324,10 @@ fun LibraryBrowserScreen(
     LaunchedEffect(libraryId) {
         if (!libraryId.isNullOrBlank() && !favoritesOnly) {
             val f = runCatching { session.api.fetchLibraryFacets(libraryId) }.getOrDefault(LibraryFacets())
-            val years = runCatching { session.api.fetchLibraryYears(libraryId) }.getOrDefault(f.years)
-            facets = f.copy(years = years.ifEmpty { f.years })
+            val years = f.years.ifEmpty {
+                runCatching { session.api.fetchLibraryYears(libraryId) }.getOrDefault(emptyList())
+            }
+            facets = f.copy(years = years)
         }
     }
 
@@ -398,6 +400,57 @@ fun LibraryBrowserScreen(
             }
         }
 
+        if (!favoritesOnly && filter.isActive) {
+            val activeChips = buildList<Pair<String, () -> Unit>> {
+                if (filter.status.isNotBlank()) {
+                    val label = when (filter.status) {
+                        "IsUnplayed" -> "未看"
+                        "IsPlayed" -> "已看"
+                        "IsFavorite" -> "收藏"
+                        else -> filter.status
+                    }
+                    add("状态：$label" to { filter = filter.copy(status = "") })
+                }
+                filter.genres.forEach { g ->
+                    add(g to { filter = filter.copy(genres = filter.genres - g) })
+                }
+                filter.years.forEach { y ->
+                    add("${y}年" to { filter = filter.copy(years = filter.years - y) })
+                }
+                filter.tags.forEach { t ->
+                    add("#$t" to { filter = filter.copy(tags = filter.tags - t) })
+                }
+                filter.networks.forEach { n ->
+                    add("平台：$n" to { filter = filter.copy(networks = filter.networks - n) })
+                }
+                (filter.studios + filter.companies).distinct().forEach { s ->
+                    add(s to { filter = filter.copy(studios = filter.studios - s, companies = filter.companies - s) })
+                }
+            }
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                items(activeChips, key = { it.first }) { (label, onRemove) ->
+                    InputChip(
+                        selected = true,
+                        onClick = onRemove,
+                        label = { Text(label, style = MaterialTheme.typography.labelSmall) },
+                        trailingIcon = {
+                            Icon(Icons.Rounded.Close, contentDescription = "移除筛选", modifier = Modifier.size(14.dp))
+                        },
+                    )
+                }
+                item(key = "clear_all_filters") {
+                    AssistChip(
+                        onClick = { filter = LibraryFilter() },
+                        label = { Text("清空筛选", style = MaterialTheme.typography.labelSmall, color = accent) },
+                    )
+                }
+            }
+        }
+
         if (loading) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator(color = accent)
@@ -460,7 +513,7 @@ fun LibraryBrowserScreen(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun LibraryFilterSheet(
     facets: LibraryFacets,
@@ -473,10 +526,12 @@ fun LibraryFilterSheet(
     var status by remember { mutableStateOf(filter.status) }
     var genres by remember { mutableStateOf(filter.genres) }
     var years by remember { mutableStateOf(filter.years) }
+    var tags by remember { mutableStateOf(filter.tags) }
     var networks by remember { mutableStateOf(filter.networks) }
-    var companies by remember { mutableStateOf(filter.companies) }
+    var studios by remember { mutableStateOf((filter.studios + filter.companies).toSet()) }
     var selSortBy by remember { mutableStateOf(sortBy) }
     var selSortOrder by remember { mutableStateOf(sortOrder) }
+    var facetSearch by remember { mutableStateOf("") }
 
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = OsmTokens.Surface) {
         LazyColumn(
@@ -488,7 +543,13 @@ fun LibraryFilterSheet(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("筛选与排序", style = MaterialTheme.typography.titleMedium, color = OsmTokens.TextPrimary, modifier = Modifier.weight(1f))
                     TextButton(onClick = {
-                        status = ""; genres = emptySet(); years = emptySet(); networks = emptySet(); companies = emptySet()
+                        status = ""
+                        genres = emptySet()
+                        years = emptySet()
+                        tags = emptySet()
+                        networks = emptySet()
+                        studios = emptySet()
+                        facetSearch = ""
                     }) { Text("重置") }
                 }
             }
@@ -496,20 +557,27 @@ fun LibraryFilterSheet(
                 Text("排序方式", style = MaterialTheme.typography.labelLarge, color = OsmTokens.TextSecondary)
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     val options = listOf(
-                        "DateCreated" to "入库时间",
+                        "DateCreated" to "最新入库",
                         "PremiereDate" to "发行日期",
-                        "CommunityRating" to "评分",
+                        "DoubanRating" to "豆瓣评分",
+                        "IMDbRating" to "IMDb评分",
+                        "TmdbRating" to "TMDb评分",
+                        "CriticRating" to "烂番茄",
+                        "CommunityRating" to "综合评分",
                         "SortName" to "名称",
+                        "Random" to "随机",
                     )
                     items(options) { (key, label) ->
                         FilterChip(selected = selSortBy == key, onClick = { selSortBy = key }, label = { Text(label) })
                     }
-                    item {
-                        FilterChip(
-                            selected = selSortOrder == "Ascending",
-                            onClick = { selSortOrder = if (selSortOrder == "Ascending") "Descending" else "Ascending" },
-                            label = { Text(if (selSortOrder == "Ascending") "升序 ↑" else "降序 ↓") },
-                        )
+                    if (selSortBy != "Random") {
+                        item {
+                            FilterChip(
+                                selected = selSortOrder == "Ascending",
+                                onClick = { selSortOrder = if (selSortOrder == "Ascending") "Descending" else "Ascending" },
+                                label = { Text(if (selSortOrder == "Ascending") "升序 ↑" else "降序 ↓") },
+                            )
+                        }
                     }
                 }
             }
@@ -521,32 +589,74 @@ fun LibraryFilterSheet(
                     }
                 }
             }
-            if (facets.genres.isNotEmpty()) {
+            val companyOrPlatformOptions = facets.resolvedStudios.filterNot { it in facets.networks }
+            if (facets.tags.size > 10 || companyOrPlatformOptions.size > 10 || facets.genres.size > 10) {
                 item {
-                    FacetChipRow("类型", facets.genres, genres) { genres = it }
+                    OutlinedTextField(
+                        value = facetSearch,
+                        onValueChange = { facetSearch = it },
+                        placeholder = { Text("快速检索类型 / 关键词 / 公司 / 平台…", style = MaterialTheme.typography.bodySmall) },
+                        leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                        trailingIcon = if (facetSearch.isNotBlank()) {
+                            {
+                                IconButton(onClick = { facetSearch = "" }) {
+                                    Icon(Icons.Rounded.Close, contentDescription = "清除", modifier = Modifier.size(16.dp))
+                                }
+                            }
+                        } else null,
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                    )
                 }
             }
-            if (facets.years.isNotEmpty()) {
+            val query = facetSearch.trim()
+            val filteredGenres = if (query.isBlank()) facets.genres else facets.genres.filter { it.contains(query, ignoreCase = true) }
+            if (filteredGenres.isNotEmpty()) {
                 item {
-                    FacetChipRow("年份", facets.years.take(25), years) { years = it }
+                    FacetChipRow("类型", filteredGenres, genres) { genres = it }
                 }
             }
-            if (facets.networks.isNotEmpty()) {
+            val filteredYears = if (query.isBlank()) facets.years else facets.years.filter { it.contains(query, ignoreCase = true) }
+            if (filteredYears.isNotEmpty()) {
                 item {
-                    FacetChipRow("播出平台", facets.networks.take(20), networks) { networks = it }
+                    FacetChipRow("年份", filteredYears, years) { years = it }
                 }
             }
-            val companyOptions = (facets.companies + facets.studios).distinct()
-            if (companyOptions.isNotEmpty()) {
+            val filteredTags = if (query.isBlank()) facets.tags else facets.tags.filter { it.contains(query, ignoreCase = true) }
+            if (filteredTags.isNotEmpty()) {
                 item {
-                    FacetChipRow("出品公司", companyOptions.take(20), companies) { companies = it }
+                    FacetChipRow("关键词", filteredTags, tags) { tags = it }
+                }
+            }
+            val filteredNetworks = if (query.isBlank()) facets.networks else facets.networks.filter { it.contains(query, ignoreCase = true) }
+            if (filteredNetworks.isNotEmpty()) {
+                item {
+                    FacetChipRow("播出平台", filteredNetworks, networks) { networks = it }
+                }
+            }
+            val filteredStudios = if (query.isBlank()) companyOrPlatformOptions else companyOrPlatformOptions.filter { it.contains(query, ignoreCase = true) }
+            if (filteredStudios.isNotEmpty()) {
+                item {
+                    FacetChipRow(
+                        title = if (facets.networks.isEmpty()) "公司 / 平台" else "出品公司",
+                        options = filteredStudios,
+                        selected = studios,
+                    ) { studios = it }
                 }
             }
             item {
                 Button(
                     onClick = {
                         onApply(
-                            LibraryFilter(status = status, genres = genres, years = years, networks = networks, companies = companies),
+                            LibraryFilter(
+                                status = status,
+                                genres = genres,
+                                years = years,
+                                tags = tags,
+                                networks = networks,
+                                studios = studios,
+                            ),
                             selSortBy,
                             selSortOrder,
                         )
@@ -561,6 +671,7 @@ fun LibraryFilterSheet(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun FacetChipRow(
     title: String,
@@ -568,16 +679,58 @@ private fun FacetChipRow(
     selected: Set<String>,
     onChange: (Set<String>) -> Unit,
 ) {
+    var expanded by remember(title) { mutableStateOf(false) }
+    val ordered = remember(options, selected) {
+        val sel = options.filter { it in selected }
+        val rest = options.filterNot { it in selected }
+        sel + rest
+    }
+    val canExpand = ordered.size > 14
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Text(title, style = MaterialTheme.typography.labelLarge, color = OsmTokens.TextSecondary)
-        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(options) { opt ->
-                val isSel = opt in selected
-                FilterChip(
-                    selected = isSel,
-                    onClick = { onChange(if (isSel) selected - opt else selected + opt) },
-                    label = { Text(opt) },
-                )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = if (selected.isEmpty()) "$title（${options.size}）" else "$title（已选 ${selected.size}）",
+                style = MaterialTheme.typography.labelLarge,
+                color = OsmTokens.TextSecondary,
+                modifier = Modifier.weight(1f),
+            )
+            if (canExpand) {
+                TextButton(
+                    onClick = { expanded = !expanded },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                ) {
+                    Text(if (expanded) "收起" else "展开全部 (${ordered.size})", style = MaterialTheme.typography.labelSmall)
+                }
+            }
+        }
+        if (expanded) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                ordered.forEach { opt ->
+                    val isSel = opt in selected
+                    FilterChip(
+                        selected = isSel,
+                        onClick = { onChange(if (isSel) selected - opt else selected + opt) },
+                        label = { Text(opt) },
+                    )
+                }
+            }
+        } else {
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(ordered, key = { it }) { opt ->
+                    val isSel = opt in selected
+                    FilterChip(
+                        selected = isSel,
+                        onClick = { onChange(if (isSel) selected - opt else selected + opt) },
+                        label = { Text(opt) },
+                    )
+                }
             }
         }
     }

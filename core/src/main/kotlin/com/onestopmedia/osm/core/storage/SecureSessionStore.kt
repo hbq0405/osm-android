@@ -107,12 +107,32 @@ class SecureSessionStore(
         accessToken: String?,
         password: String? = null,
     ): List<OsmSavedAccount> {
-        val normalized = account.copy(serverEntry = OsmUrlNormalizer.normalizeBaseUrl(account.serverEntry))
+        val normalizedBase = OsmUrlNormalizer.normalizeBaseUrl(account.serverEntry)
+        val normalized = if (account.privateAccount) {
+            // Private accounts may keep username/server metadata for quick-pick,
+            // but NEVER persist access tokens, passwords, or auto-login state.
+            account.copy(
+                serverEntry = normalizedBase,
+                keepSignedIn = false,
+                savePassword = false,
+            )
+        } else {
+            account.copy(serverEntry = normalizedBase)
+        }
         val list = loadAccounts().toMutableList()
         val idx = list.indexOfFirst { it.id == normalized.id }
         if (idx >= 0) list[idx] = normalized else list.add(0, normalized)
         val sorted = list.sortedByDescending { it.lastUsedAtEpochMs }
         storage.putString(KEY_ACCOUNTS, json.encodeToString(sorted))
+
+        if (normalized.privateAccount) {
+            storage.remove(tokenKey(normalized.id))
+            storage.remove(passwordKey(normalized.id))
+            if (getActiveAccountId() == normalized.id) {
+                storage.remove(KEY_ACTIVE_ACCOUNT_ID)
+            }
+            return sorted
+        }
 
         if (normalized.keepSignedIn && !accessToken.isNullOrBlank()) {
             storage.putString(tokenKey(normalized.id), accessToken)
@@ -126,6 +146,46 @@ class SecureSessionStore(
             storage.remove(passwordKey(normalized.id))
         }
         return sorted
+    }
+
+    fun updateAccountSavePassword(
+        accountId: String,
+        savePassword: Boolean,
+        password: String? = null,
+    ): List<OsmSavedAccount> {
+        val list = loadAccounts().toMutableList()
+        val idx = list.indexOfFirst { it.id == accountId }
+        if (idx < 0) {
+            if (!savePassword) storage.remove(passwordKey(accountId))
+            return list
+        }
+        val existing = list[idx]
+        if (existing.privateAccount) {
+            list[idx] = existing.copy(keepSignedIn = false, savePassword = false)
+            storage.putString(KEY_ACCOUNTS, json.encodeToString(list))
+            storage.remove(tokenKey(accountId))
+            storage.remove(passwordKey(accountId))
+            if (getActiveAccountId() == accountId) storage.remove(KEY_ACTIVE_ACCOUNT_ID)
+            return list
+        }
+        val effectiveSave = savePassword && (!password.isNullOrEmpty() || !getSavedPassword(accountId).isNullOrEmpty())
+        list[idx] = existing.copy(savePassword = effectiveSave)
+        storage.putString(KEY_ACCOUNTS, json.encodeToString(list))
+        if (effectiveSave) {
+            if (!password.isNullOrEmpty()) {
+                storage.putString(passwordKey(accountId), password)
+            }
+        } else {
+            storage.remove(passwordKey(accountId))
+        }
+        return list
+    }
+
+    fun savePasswordPreference(): Boolean =
+        storage.getString(KEY_SAVE_PASSWORD_PREF)?.toBooleanStrictOrNull() ?: false
+
+    fun setSavePasswordPreference(enabled: Boolean) {
+        storage.putString(KEY_SAVE_PASSWORD_PREF, enabled.toString())
     }
 
     fun removeAccount(accountId: String): List<OsmSavedAccount> {
@@ -156,9 +216,14 @@ class SecureSessionStore(
     fun setActiveAccountId(accountId: String?) {
         if (accountId.isNullOrBlank()) {
             storage.remove(KEY_ACTIVE_ACCOUNT_ID)
-        } else {
-            storage.putString(KEY_ACTIVE_ACCOUNT_ID, accountId)
+            return
         }
+        val acct = loadAccounts().firstOrNull { it.id == accountId }
+        if (acct?.privateAccount == true || acct?.keepSignedIn == false) {
+            storage.remove(KEY_ACTIVE_ACCOUNT_ID)
+            return
+        }
+        storage.putString(KEY_ACTIVE_ACCOUNT_ID, accountId)
     }
 
     fun getOrCreateDeviceId(generator: () -> String = { java.util.UUID.randomUUID().toString() }): String {
@@ -176,5 +241,6 @@ class SecureSessionStore(
         private const val KEY_ACCOUNTS = "saved_accounts_v1"
         private const val KEY_ACTIVE_ACCOUNT_ID = "active_account_id_v1"
         private const val KEY_DEVICE_ID = "device_id_v1"
+        private const val KEY_SAVE_PASSWORD_PREF = "save_password_pref_v1"
     }
 }

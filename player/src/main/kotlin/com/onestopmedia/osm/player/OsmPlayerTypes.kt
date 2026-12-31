@@ -64,6 +64,7 @@ data class DiagnosticHudState(
 
 data class PlayerUiState(
     val item: MediaItem? = null,
+    val seriesItem: MediaItem? = null,
     val mediaSources: List<OsmMediaSource> = emptyList(),
     val activeSource: OsmMediaSource? = null,
     val playSessionId: String = "",

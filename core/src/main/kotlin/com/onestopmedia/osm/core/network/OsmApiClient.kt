@@ -327,17 +327,38 @@ class OsmApiClient(
         if (filter.genres.isNotEmpty()) query += "Genres" to filter.genres.sorted().joinToString(",")
         if (filter.tags.isNotEmpty()) query += "Tags" to filter.tags.sorted().joinToString(",")
         if (filter.years.isNotEmpty()) query += "Years" to filter.years.sorted().joinToString(",")
+        val combinedStudios = (filter.studios + filter.companies).map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+        if (combinedStudios.isNotEmpty()) query += "Studios" to combinedStudios.sorted().joinToString(",")
         if (filter.networks.isNotEmpty()) query += "Networks" to filter.networks.sorted().joinToString(",")
-        if (filter.companies.isNotEmpty()) query += "Studios" to filter.companies.sorted().joinToString(",")
         if (!searchTerm.isNullOrBlank()) query += "SearchTerm" to searchTerm
         return requestJson("GET", "$encodedUserPath/Items", query)
     }
 
-    suspend fun fetchLibraryFacets(parentId: String): LibraryFacets =
-        requestJson("GET", "/api/tv/Items/Filters", listOf("ParentId" to parentId))
+    /**
+     * Fetches full library filter facets (`Genres`, `Tags`, `Studios`, `OfficialRatings`, `Years`)
+     * from `/Items/Filters` (matching Go `catalogFilters`), merging `/api/tv/Items/Filters` if needed.
+     */
+    suspend fun fetchLibraryFacets(parentId: String): LibraryFacets {
+        val full = runCatching {
+            requestJson<LibraryFacets>("GET", "/Items/Filters", listOf("ParentId" to parentId))
+        }.getOrNull()
+        if (full != null && (full.genres.isNotEmpty() || full.tags.isNotEmpty())) {
+            return full
+        }
+        val tv = runCatching {
+            requestJson<LibraryFacets>("GET", "/api/tv/Items/Filters", listOf("ParentId" to parentId))
+        }.getOrNull()
+        if (full != null) {
+            return full.copy(
+                genres = full.genres.ifEmpty { tv?.genres.orEmpty() },
+                tags = full.tags.ifEmpty { tv?.tags.orEmpty() },
+            )
+        }
+        return tv ?: LibraryFacets()
+    }
 
     suspend fun fetchLibraryYears(parentId: String): List<String> =
-        requestJson<LibraryFacets>("GET", "/Items/Filters", listOf("ParentId" to parentId)).years
+        fetchLibraryFacets(parentId).years
 
     suspend fun fetchLibraryFolders(
         libraryId: String,
@@ -508,8 +529,9 @@ class OsmApiClient(
         parentId: String,
         tab: String,
         key: String? = null,
-        sortBy: String = "SortName",
-        sortOrder: String = "Ascending",
+        sortBy: String = "DateCreated",
+        sortOrder: String = "Descending",
+        shuffleSeed: String? = null,
         startIndex: Int = 0,
         limit: Int = 60,
     ): MusicGroupsResponse {
@@ -522,6 +544,9 @@ class OsmApiClient(
             "Limit" to limit.toString(),
         )
         if (!key.isNullOrBlank()) query += "Key" to key
+        if (sortBy.equals("Random", ignoreCase = true) && !shuffleSeed.isNullOrBlank()) {
+            query += "ShuffleSeed" to shuffleSeed
+        }
         return requestJson("GET", "$encodedUserPath/Music", query)
     }
 
@@ -539,6 +564,9 @@ class OsmApiClient(
         )
         if (list.parentId.isNotBlank()) query += "ParentId" to list.parentId
         if (!list.key.isNullOrBlank()) query += "Key" to list.key
+        if (list.sortBy.equals("Random", ignoreCase = true) && !list.shuffleSeed.isNullOrBlank()) {
+            query += "ShuffleSeed" to list.shuffleSeed
+        }
         return requestJson("GET", "$encodedUserPath/Music", query)
     }
 
@@ -546,7 +574,8 @@ class OsmApiClient(
         val query = mutableListOf<Pair<String, String>>()
         if (!parentId.isNullOrBlank()) query += "ParentId" to parentId
         if (!itemId.isNullOrBlank()) query += "ItemId" to itemId
-        return requestJson<MusicGroupsResponse>("GET", "$encodedUserPath/Music/Playlists", query).items
+        val resp = requestJson<MusicGroupsResponse>("GET", "$encodedUserPath/Music/Playlists", query)
+        return resp.resolvedPlaylists
     }
 
     suspend fun createMusicPlaylist(name: String): MusicGroup =
@@ -610,6 +639,9 @@ class OsmApiClient(
         libraryId: Int? = null,
         personId: Int? = null,
         place: String? = null,
+        country: String? = null,
+        admin1: String? = null,
+        searchQuery: String? = null,
         dateFrom: String? = null,
         dateTo: String? = null,
         sort: String = "taken_at",
@@ -626,7 +658,10 @@ class OsmApiClient(
         )
         if (libraryId != null) query += "library_id" to libraryId.toString()
         if (personId != null) query += "person_ids" to personId.toString()
+        if (!country.isNullOrBlank()) query += "country" to country
+        if (!admin1.isNullOrBlank()) query += "admin1" to admin1
         if (!place.isNullOrBlank()) query += "city" to place
+        if (!searchQuery.isNullOrBlank()) query += "q" to searchQuery.trim()
         if (!dateFrom.isNullOrBlank()) query += "date_from" to dateFrom
         if (!dateTo.isNullOrBlank()) query += "date_to" to dateTo
         if (latestOnly) query += "latest_only" to "true"
@@ -634,21 +669,21 @@ class OsmApiClient(
     }
 
     suspend fun fetchPhotoDetail(photoId: Int): PhotoDetailResponse =
-        requestJson("GET", "/api/tv/Photos/$photoId")
+        requestJson("GET", "$encodedUserPath/Photos/$photoId")
 
     suspend fun fetchPhotoTimeline(libraryId: Int?): PhotoTimelineResponse {
         val query = if (libraryId != null) listOf("library_id" to libraryId.toString()) else emptyList()
-        return requestJson("GET", "/api/tv/Photos/Timeline", query)
+        return requestJson("GET", "$encodedUserPath/Photos/Timeline", query)
     }
 
     suspend fun fetchPhotoPeople(libraryId: Int?): PhotoPeopleResponse {
         val query = if (libraryId != null) listOf("library_id" to libraryId.toString()) else emptyList()
-        return requestJson("GET", "/api/tv/Photos/People", query)
+        return requestJson("GET", "$encodedUserPath/Photos/People", query)
     }
 
     suspend fun fetchPhotoPlaces(libraryId: Int?): PhotoPlacesResponse {
         val query = if (libraryId != null) listOf("library_id" to libraryId.toString()) else emptyList()
-        return requestJson("GET", "/api/tv/Photos/Places", query)
+        return requestJson("GET", "$encodedUserPath/Photos/Places", query)
     }
 
     // ==================== Playback, Danmaku, Subtitles & Transcode ====================

@@ -7,6 +7,7 @@ import com.onestopmedia.osm.core.model.MusicGroup
 import com.onestopmedia.osm.core.model.OsmClientIdentity
 import com.onestopmedia.osm.core.model.OsmPreferenceScope
 import com.onestopmedia.osm.core.model.OsmUrlNormalizer
+import com.onestopmedia.osm.core.model.PhotoPerson
 import java.net.URI
 import java.net.URLEncoder
 import java.util.Locale
@@ -157,6 +158,10 @@ object PlaybackAddressResolver {
         maxWidth: Int = 480,
     ): String? {
         if (serverEndpoint.isBlank()) return null
+        val base = OsmUrlNormalizer.normalizeBaseUrl(serverEndpoint)
+        if (imageType == "Primary" && item.type.equals("Audio", ignoreCase = true) && !item.artworkHash.isNullOrBlank()) {
+            return "$base/api/image_proxy?cache=${encodeQuery(item.artworkHash)}&maxWidth=$maxWidth"
+        }
         val (targetId, tag) = when (imageType) {
             "Backdrop" -> {
                 val ownTag = item.backdropImageTags?.firstOrNull()?.takeIf { it.isNotBlank() }
@@ -189,7 +194,6 @@ object PlaybackAddressResolver {
         if (tag.isNullOrBlank() && imageType == "Primary" && !isLibraryOrPhoto) {
             return null
         }
-        val base = OsmUrlNormalizer.normalizeBaseUrl(serverEndpoint)
         val params = buildList {
             if (maxWidth > 0) add("maxWidth=$maxWidth")
             if (!tag.isNullOrBlank()) add("tag=${encodeQuery(tag)}")
@@ -197,6 +201,50 @@ object PlaybackAddressResolver {
         }.joinToString("&")
         val path = "/api/tv/Items/${encodeSegment(targetId)}/Images/$imageType"
         return if (params.isEmpty()) "$base$path" else "$base$path?$params"
+    }
+
+    /**
+     * Web-aligned detail/player title logo rule (`api.js`: `detailTitleLogo`):
+     * returns Logo URL ONLY when `UseLogoAsTitle == true` AND own `ImageTags["Logo"]` is non-empty.
+     */
+    fun detailTitleLogoUrl(
+        item: MediaItem?,
+        serverEndpoint: String,
+        accessToken: String,
+        maxWidth: Int = 720,
+    ): String? {
+        if (item == null || item.useLogoAsTitle != true) return null
+        val logoTag = item.imageTags?.get("Logo")?.takeIf { it.isNotBlank() } ?: return null
+        if (serverEndpoint.isBlank() || item.id.isBlank()) return null
+        val base = OsmUrlNormalizer.normalizeBaseUrl(serverEndpoint)
+        val params = buildList {
+            if (maxWidth > 0) add("maxWidth=$maxWidth")
+            add("tag=${encodeQuery(logoTag)}")
+            if (accessToken.isNotBlank()) add("X-Emby-Token=${encodeQuery(accessToken)}")
+        }.joinToString("&")
+        return "$base/api/tv/Items/${encodeSegment(item.id)}/Images/Logo?$params"
+    }
+
+    /**
+     * Web-aligned Home Hero logo rule (`HomeHero.vue` + `UseLogoAsTitle` guard):
+     * returns `null` if `UseLogoAsTitle == false` or `ImageTags["Logo"]` is absent.
+     */
+    fun heroTitleLogoUrl(
+        item: MediaItem?,
+        serverEndpoint: String,
+        accessToken: String,
+        maxWidth: Int = 720,
+    ): String? {
+        if (item == null || item.useLogoAsTitle == false) return null
+        val logoTag = item.imageTags?.get("Logo")?.takeIf { it.isNotBlank() } ?: return null
+        if (serverEndpoint.isBlank() || item.id.isBlank()) return null
+        val base = OsmUrlNormalizer.normalizeBaseUrl(serverEndpoint)
+        val params = buildList {
+            if (maxWidth > 0) add("maxWidth=$maxWidth")
+            add("tag=${encodeQuery(logoTag)}")
+            if (accessToken.isNotBlank()) add("X-Emby-Token=${encodeQuery(accessToken)}")
+        }.joinToString("&")
+        return "$base/api/tv/Items/${encodeSegment(item.id)}/Images/Logo?$params"
     }
 
     fun itemPrimaryImageUrlById(
@@ -238,31 +286,102 @@ object PlaybackAddressResolver {
         accessToken: String,
         maxWidth: Int = 360,
     ): String? {
-        val coverId = group.coverItemId?.takeIf { it.isNotBlank() } ?: return null
+        if (serverEndpoint.isBlank()) return null
+        val base = OsmUrlNormalizer.normalizeBaseUrl(serverEndpoint)
+        val hash = group.artworkHash?.takeIf { it.isNotBlank() }
+        if (hash != null) {
+            val variant = if (group.kind.equals("artists", ignoreCase = true)) "&variantGroup=avatar" else ""
+            return "$base/api/image_proxy?cache=${encodeQuery(hash)}&maxWidth=$maxWidth$variant"
+        }
+        val artistImg = group.artistImage
+        if (artistImg != null && artistImg.itemId.isNotBlank()) {
+            val params = buildList {
+                if (artistImg.tag.isNotBlank()) add("tag=${encodeQuery(artistImg.tag)}")
+                if (maxWidth > 0) add("maxWidth=$maxWidth")
+                if (accessToken.isNotBlank()) add("X-Emby-Token=${encodeQuery(accessToken)}")
+            }.joinToString("&")
+            return "$base/api/tv/Items/${encodeSegment(artistImg.itemId)}/Images/Backdrop/${artistImg.index}?$params"
+        }
+        val coverId = group.coverItemId?.takeIf { it.isNotBlank() }
+            ?: group.representativeItemId?.takeIf { it.isNotBlank() }
+            ?: return null
+        val tag = group.coverImageTag?.takeIf { it.isNotBlank() }
+            ?: group.primaryImageTag?.takeIf { it.isNotBlank() }
+            ?: group.imageTags?.get("Primary")?.takeIf { it.isNotBlank() }
         return itemPrimaryImageUrlById(
             itemId = coverId,
-            imageTag = group.coverImageTag,
+            imageTag = tag,
             serverEndpoint = serverEndpoint,
             accessToken = accessToken,
             maxWidth = maxWidth,
         )
     }
 
+    /**
+     * Exact OSM Go photo image route (`GET /api/tv/Users/{userId}/Photos/{assetId}/Image?size=...&api_key=...`).
+     * Valid server sizes: `small`, `preview`, `original`.
+     */
     fun photoImageUrl(
         photoId: Int,
         serverEndpoint: String,
         accessToken: String,
-        original: Boolean = false,
-        maxWidth: Int = 600,
+        userId: String = "",
+        size: String = "small",
     ): String? {
         if (serverEndpoint.isBlank() || photoId <= 0) return null
         val base = OsmUrlNormalizer.normalizeBaseUrl(serverEndpoint)
-        val path = if (original) "/api/tv/Photos/$photoId/Original" else "/api/tv/Photos/$photoId/Thumb"
+        val normalizedSize = when (size.trim().lowercase(Locale.ROOT)) {
+            "original" -> "original"
+            "preview", "large", "medium" -> "preview"
+            else -> "small"
+        }
+        val path = if (userId.isNotBlank()) {
+            "/api/tv/Users/${encodeSegment(userId)}/Photos/$photoId/Image"
+        } else {
+            "/api/tv/Photos/$photoId/Image"
+        }
         val params = buildList {
-            if (!original && maxWidth > 0) add("maxWidth=$maxWidth")
-            if (accessToken.isNotBlank()) add("X-Emby-Token=${encodeQuery(accessToken)}")
+            add("size=$normalizedSize")
+            if (accessToken.isNotBlank()) add("api_key=${encodeQuery(accessToken)}")
         }.joinToString("&")
-        return if (params.isEmpty()) "$base$path" else "$base$path?$params"
+        return "$base$path?$params"
+    }
+
+    /**
+     * Exact OSM Go face crop thumbnail route (`GET /api/tv/Users/{userId}/Photos/Faces/{faceId}/Thumb?api_key=...`).
+     */
+    fun photoFaceThumbUrl(
+        faceId: Int,
+        serverEndpoint: String,
+        accessToken: String,
+        userId: String = "",
+    ): String? {
+        if (serverEndpoint.isBlank() || faceId <= 0) return null
+        val base = OsmUrlNormalizer.normalizeBaseUrl(serverEndpoint)
+        val path = if (userId.isNotBlank()) {
+            "/api/tv/Users/${encodeSegment(userId)}/Photos/Faces/$faceId/Thumb"
+        } else {
+            "/api/tv/Photos/Faces/$faceId/Thumb"
+        }
+        return if (accessToken.isNotBlank()) "$base$path?api_key=${encodeQuery(accessToken)}" else "$base$path"
+    }
+
+    /**
+     * Person avatar URL matching Web `PhotoLibrary.vue:1092`: prefers face crop (`cover_face_id`),
+     * falling back to `cover_asset_id` small thumbnail.
+     */
+    fun photoPersonAvatarUrl(
+        person: PhotoPerson,
+        serverEndpoint: String,
+        accessToken: String,
+        userId: String = "",
+    ): String? {
+        val faceId = person.coverFaceId?.takeIf { it > 0 }
+        if (faceId != null) {
+            return photoFaceThumbUrl(faceId, serverEndpoint, accessToken, userId)
+        }
+        val assetId = person.coverAssetId?.takeIf { it > 0 } ?: return null
+        return photoImageUrl(assetId, serverEndpoint, accessToken, userId, size = "small")
     }
 
     private fun appendTokenIfSameOrigin(url: String, serverEndpoint: String, accessToken: String): String {

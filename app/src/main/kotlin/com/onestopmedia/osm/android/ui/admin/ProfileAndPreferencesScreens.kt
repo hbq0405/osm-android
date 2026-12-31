@@ -15,6 +15,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.onestopmedia.osm.android.BuildConfig
 import com.onestopmedia.osm.android.state.OsmAppState
@@ -260,6 +262,9 @@ fun PreferencesScreen(
     var autoCropOn by remember { mutableStateOf(appState.prefsStore.autoCropBlackBars(session.scope)) }
     var swVideo by remember { mutableStateOf(appState.prefsStore.softwareVideoPreferred(session.scope)) }
     var hudOn by remember { mutableStateOf(appState.prefsStore.diagnosticHudVisible(session.scope)) }
+    var showSavePasswordDialog by remember { mutableStateOf(false) }
+    var passwordInput by remember { mutableStateOf("") }
+    var passwordVisible by remember { mutableStateOf(false) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize().statusBarsPadding(),
@@ -272,6 +277,54 @@ fun PreferencesScreen(
                     Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回", tint = OsmTokens.TextPrimary)
                 }
                 Text("偏好设置与多端同步", style = MaterialTheme.typography.titleLarge, color = OsmTokens.TextPrimary, fontWeight = FontWeight.Bold)
+            }
+        }
+
+        if (session.account.privateAccount || session.user.isAdministrator || session.account.savePassword) {
+            item {
+                OsmGlassSurface(modifier = Modifier.fillMaxWidth(), cornerRadius = 18.dp) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            text = when {
+                                session.account.privateAccount -> "私密账号安全"
+                                session.user.isAdministrator -> "管理员登录安全"
+                                else -> "账号登录安全"
+                            },
+                            style = MaterialTheme.typography.titleSmall,
+                            color = LocalOsmTheme.current.accent,
+                        )
+                        if (session.account.privateAccount) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Icon(Icons.Rounded.LockPerson, contentDescription = null, tint = OsmTokens.Amber)
+                                Text(
+                                    text = "当前为私密账号：仅保留账号名以便登录回填，绝不保存密码或免密令牌，每次登录均需重新输入密码。",
+                                    color = OsmTokens.TextSecondary,
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                            }
+                        } else {
+                            PrefSwitchRow(
+                                title = "保存密码",
+                                subtitle = "默认关闭；仅勾选后使用 Android Keystore 加密保存密码，取消勾选将立即清除已保存的密码",
+                                checked = session.account.savePassword,
+                            ) { enabled ->
+                                if (!enabled) {
+                                    appState.updateCurrentAccountSavePassword(false)
+                                } else {
+                                    val saved = appState.updateCurrentAccountSavePassword(true)
+                                    if (!saved) {
+                                        passwordInput = ""
+                                        passwordVisible = false
+                                        showSavePasswordDialog = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -352,6 +405,53 @@ fun PreferencesScreen(
                 }
             }
         }
+    }
+
+    if (showSavePasswordDialog) {
+        AlertDialog(
+            onDismissRequest = { showSavePasswordDialog = false },
+            title = { Text("启用保存密码") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "请输入当前账号「${session.account.username}」的密码，确认后将使用 Android Keystore 加密保存。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = OsmTokens.TextSecondary,
+                    )
+                    OutlinedTextField(
+                        value = passwordInput,
+                        onValueChange = { passwordInput = it },
+                        label = { Text("当前账号密码") },
+                        singleLine = true,
+                        visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            IconButton(onClick = { passwordVisible = !passwordVisible }) {
+                                Icon(
+                                    if (passwordVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                    contentDescription = "显示/隐藏密码",
+                                )
+                            }
+                        },
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = passwordInput.isNotEmpty(),
+                    onClick = {
+                        appState.updateCurrentAccountSavePassword(true, explicitPassword = passwordInput)
+                        passwordInput = ""
+                        showSavePasswordDialog = false
+                    },
+                ) { Text("确认保存") }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    passwordInput = ""
+                    showSavePasswordDialog = false
+                }) { Text("取消") }
+            },
+        )
     }
 }
 

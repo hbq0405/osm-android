@@ -1,5 +1,6 @@
 package com.onestopmedia.osm.core.model
 
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -13,6 +14,7 @@ import kotlinx.serialization.encoding.Encoder
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonDecoder
 import kotlinx.serialization.json.JsonEncoder
+import kotlinx.serialization.json.JsonNames
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -283,8 +285,12 @@ data class MediaItem(
     @SerialName("RunTimeTicks") val runTimeTicks: Long? = null,
     @SerialName("CommunityRating") val communityRating: Double? = null,
     @SerialName("DoubanRating") val doubanRating: Double? = null,
-    @SerialName("ImdbRating") val imdbRating: Double? = null,
-    @SerialName("TmdbRating") val tmdbRating: Double? = null,
+    @OptIn(ExperimentalSerializationApi::class)
+    @JsonNames("IMDbRating", "ImdbRating")
+    @SerialName("IMDbRating") val imdbRating: Double? = null,
+    @OptIn(ExperimentalSerializationApi::class)
+    @JsonNames("TMDbRating", "TmdbRating")
+    @SerialName("TMDbRating") val tmdbRating: Double? = null,
     @SerialName("CriticRating") val criticRating: Int? = null,
     @SerialName("OfficialRating") val officialRating: String? = null,
     @SerialName("CustomRating") val customRating: String? = null,
@@ -374,8 +380,9 @@ data class MediaItem(
             if ((imdbRating ?: 0.0) > 0.0) {
                 add(MediaRating(RatingSource.Imdb, String.format(Locale.ROOT, "%.1f", imdbRating)))
             }
-            if ((tmdbRating ?: 0.0) > 0.0) {
-                add(MediaRating(RatingSource.Tmdb, String.format(Locale.ROOT, "%.1f", tmdbRating)))
+            val effectiveTmdb = tmdbRating?.takeIf { it > 0.0 } ?: communityRating?.takeIf { it > 0.0 }
+            if (effectiveTmdb != null) {
+                add(MediaRating(RatingSource.Tmdb, String.format(Locale.ROOT, "%.1f", effectiveTmdb)))
             }
             val critic = criticRating
             if (critic != null && critic in 0..100) {
@@ -410,19 +417,25 @@ data class LibraryFacets(
     @SerialName("Networks") val networks: List<String> = emptyList(),
     @SerialName("Companies") val companies: List<String> = emptyList(),
     @SerialName("Studios") val studios: List<String> = emptyList(),
-)
+    @SerialName("OfficialRatings") val officialRatings: List<String> = emptyList(),
+) {
+    /** Unified company / network studio facets matching Go `/Items/Filters` (`Studios`) + optional split lists. */
+    val resolvedStudios: List<String>
+        get() = (studios + networks + companies).map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+}
 
 data class LibraryFilter(
     val status: String = "",
     val genres: Set<String> = emptySet(),
     val tags: Set<String> = emptySet(),
     val years: Set<String> = emptySet(),
+    val studios: Set<String> = emptySet(),
     val networks: Set<String> = emptySet(),
     val companies: Set<String> = emptySet(),
 ) {
     val isActive: Boolean
         get() = status.isNotEmpty() || genres.isNotEmpty() || tags.isNotEmpty() ||
-            years.isNotEmpty() || networks.isNotEmpty() || companies.isNotEmpty()
+            years.isNotEmpty() || studios.isNotEmpty() || networks.isNotEmpty() || companies.isNotEmpty()
 }
 
 enum class MetadataRefreshAction(val rawValue: String, val label: String) {

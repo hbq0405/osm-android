@@ -52,10 +52,24 @@ fun LoginScreen(
     var password by remember { mutableStateOf("") }
     var passwordVisible by remember { mutableStateOf(false) }
     var keepSignedIn by remember { mutableStateOf(true) }
-    var savePassword by remember { mutableStateOf(false) }
+    var savePassword by remember(ui.savePasswordPreference) { mutableStateOf(ui.savePasswordPreference) }
     var isSubmitting by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf(ui.authError) }
     var showLanSheet by remember { mutableStateOf(false) }
+
+    val matchedSavedAccount = remember(ui.savedAccounts, serverUrl, username) {
+        val trimmedUser = username.trim()
+        if (trimmedUser.isEmpty()) {
+            null
+        } else {
+            val normalizedServer = serverUrl.trim().trimEnd('/')
+            ui.savedAccounts.firstOrNull { acct ->
+                acct.username.equals(trimmedUser, ignoreCase = true) &&
+                    (normalizedServer.isBlank() || acct.serverEntry.trimEnd('/').equals(normalizedServer, ignoreCase = true))
+            }
+        }
+    }
+    val isKnownPrivateAccount = matchedSavedAccount?.privateAccount == true
 
     val parsedHost = remember(serverUrl) { OsmUrlNormalizer.extractHost(serverUrl) }
     val isPrivateHost = remember(parsedHost) { OsmUrlNormalizer.isPrivateOrLocalHost(parsedHost) }
@@ -91,6 +105,60 @@ fun LoginScreen(
             style = MaterialTheme.typography.bodySmall,
             color = OsmTokens.TextSecondary,
         )
+
+        if (ui.savedAccounts.isNotEmpty()) {
+            OsmGlassSurface(modifier = Modifier.fillMaxWidth(), cornerRadius = 18.dp) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("已保存账号（点选回填）", style = MaterialTheme.typography.labelLarge, color = OsmTokens.TextSecondary)
+                    ui.savedAccounts.take(5).forEach { acct ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable {
+                                    val srv = ui.savedServers.firstOrNull {
+                                        it.serverEntry == acct.serverEntry || it.serverId == acct.serverId
+                                    }
+                                    serverUrl = acct.serverEntry
+                                    allowCleartextHttp = srv?.allowCleartextHttp ?: acct.serverEntry.startsWith("http://", true)
+                                    username = acct.username
+                                    password = ""
+                                    if (acct.privateAccount) {
+                                        keepSignedIn = false
+                                        savePassword = false
+                                    } else {
+                                        keepSignedIn = acct.keepSignedIn
+                                        savePassword = acct.savePassword
+                                    }
+                                    errorMessage = null
+                                }
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                if (acct.privateAccount) Icons.Rounded.LockPerson else Icons.Rounded.Person,
+                                contentDescription = null,
+                                tint = if (acct.privateAccount) OsmTokens.Amber else accent,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(acct.username, color = OsmTokens.TextPrimary, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                                    if (acct.privateAccount) {
+                                        Text("私密 · 需输密码", color = OsmTokens.Amber, style = MaterialTheme.typography.labelSmall)
+                                    } else if (acct.isAdministrator) {
+                                        Text("管理员", color = accent, style = MaterialTheme.typography.labelSmall)
+                                    }
+                                }
+                                Text("${acct.serverName} · ${acct.serverEntry}", color = OsmTokens.TextSecondary, style = MaterialTheme.typography.labelSmall)
+                            }
+                            Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = OsmTokens.TextSecondary)
+                        }
+                    }
+                }
+            }
+        }
 
         if (ui.savedServers.isNotEmpty()) {
             OsmGlassSurface(modifier = Modifier.fillMaxWidth(), cornerRadius = 18.dp) {
@@ -196,20 +264,57 @@ fun LoginScreen(
                     visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
                 )
 
-                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("保持登录（仅加密保存 Token）", style = MaterialTheme.typography.bodyMedium, color = OsmTokens.TextPrimary)
-                        Text("使用 Android Keystore 加密，默认不保存原密码", style = MaterialTheme.typography.labelSmall, color = OsmTokens.TextSecondary)
+                if (isKnownPrivateAccount) {
+                    Surface(
+                        color = OsmTokens.Amber.copy(alpha = 0.14f),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(Icons.Rounded.LockPerson, contentDescription = null, tint = OsmTokens.Amber, modifier = Modifier.size(18.dp))
+                            Text(
+                                text = "私密账号仅保存用户名，绝不保存密码与免密令牌，每次登录均需重新输入密码。",
+                                color = OsmTokens.Amber,
+                                style = MaterialTheme.typography.labelSmall,
+                            )
+                        }
                     }
-                    Switch(checked = keepSignedIn, onCheckedChange = { keepSignedIn = it })
                 }
 
                 Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("记住密码（可选）", style = MaterialTheme.typography.bodyMedium, color = OsmTokens.TextPrimary)
-                        Text("仅显式开启后加密保存原密码，用于令牌失效一键重登", style = MaterialTheme.typography.labelSmall, color = OsmTokens.TextSecondary)
+                        Text("保持登录（仅加密保存 Token）", style = MaterialTheme.typography.bodyMedium, color = OsmTokens.TextPrimary)
+                        Text(
+                            if (isKnownPrivateAccount) "私密账号禁止保持登录，已自动关闭" else "使用 Android Keystore 加密，默认不保存原密码",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = OsmTokens.TextSecondary,
+                        )
                     }
-                    Switch(checked = savePassword, onCheckedChange = { savePassword = it })
+                    Switch(
+                        checked = if (isKnownPrivateAccount) false else keepSignedIn,
+                        enabled = !isKnownPrivateAccount,
+                        onCheckedChange = { keepSignedIn = it },
+                    )
+                }
+
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("保存密码（可选，默认关闭）", style = MaterialTheme.typography.bodyMedium, color = OsmTokens.TextPrimary)
+                        Text(
+                            if (isKnownPrivateAccount) "私密账号绝不保存密码" else "仅显式勾选后加密保存原密码，可在个人偏好中随时关闭并清除",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = OsmTokens.TextSecondary,
+                        )
+                    }
+                    Switch(
+                        checked = if (isKnownPrivateAccount) false else savePassword,
+                        enabled = !isKnownPrivateAccount,
+                        onCheckedChange = { savePassword = it },
+                    )
                 }
 
                 if (!errorMessage.isNullOrBlank()) {
@@ -241,8 +346,8 @@ fun LoginScreen(
                                 allowCleartextHttp = allowCleartextHttp,
                                 username = username,
                                 password = password,
-                                keepSignedIn = keepSignedIn,
-                                savePassword = savePassword,
+                                keepSignedIn = if (isKnownPrivateAccount) false else keepSignedIn,
+                                savePassword = if (isKnownPrivateAccount) false else savePassword,
                             )
                             isSubmitting = false
                             res.onFailure { errorMessage = it.message ?: "登录失败" }
@@ -415,7 +520,9 @@ fun AccountSwitcherSheet(
                             Column(modifier = Modifier.weight(1f)) {
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     Text(acct.username, color = OsmTokens.TextPrimary, fontWeight = FontWeight.SemiBold)
-                                    if (acct.isAdministrator) {
+                                    if (acct.privateAccount) {
+                                        Text("私密 · 需输密码", color = OsmTokens.Amber, style = MaterialTheme.typography.labelSmall)
+                                    } else if (acct.isAdministrator) {
                                         Text("管理员", color = OsmTokens.Amber, style = MaterialTheme.typography.labelSmall)
                                     }
                                     if (isCurrent) {

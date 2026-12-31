@@ -11,6 +11,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
+import androidx.compose.material.icons.automirrored.rounded.Sort
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -36,6 +37,18 @@ private enum class MusicTab(val raw: String, val label: String) {
     Playlists("playlists", "歌单"),
 }
 
+private data class MusicSortState(
+    val sortBy: String = "DateCreated",
+    val sortOrder: String = "Descending",
+    val shuffleSeed: String? = null,
+)
+
+private val MusicSortOptions = listOf(
+    "DateCreated" to "最新入库",
+    "SortName" to "名称",
+    "Random" to "随机",
+)
+
 @Composable
 fun MusicLibraryScreen(
     appState: OsmAppState,
@@ -51,9 +64,12 @@ fun MusicLibraryScreen(
     var activeTab by remember { mutableStateOf(MusicTab.Recommended) }
     var selectedGroup by remember { mutableStateOf<MusicGroup?>(null) }
     var recommended by remember { mutableStateOf<MusicRecommendedResponse?>(null) }
+    var fallbackLatestAlbums by remember { mutableStateOf<List<MusicGroup>>(emptyList()) }
     var groups by remember { mutableStateOf<List<MusicGroup>>(emptyList()) }
     var tracks by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
     var playlists by remember { mutableStateOf<List<MusicGroup>>(emptyList()) }
+    val sortByTab = remember { mutableStateMapOf<MusicTab, MusicSortState>() }
+    val currentSort = sortByTab[activeTab] ?: MusicSortState()
     var loading by remember { mutableStateOf(true) }
     var showCreatePlaylist by remember { mutableStateOf(false) }
     var newPlaylistName by remember { mutableStateOf("") }
@@ -62,6 +78,7 @@ fun MusicLibraryScreen(
     suspend fun loadContent() {
         loading = true
         runCatching {
+            val sort = sortByTab[activeTab] ?: MusicSortState()
             if (selectedGroup != null) {
                 val grp = selectedGroup!!
                 tracks = session.api.fetchMusicTracks(
@@ -69,24 +86,82 @@ fun MusicLibraryScreen(
                         parentId = if (activeTab == MusicTab.Playlists) "" else libraryId,
                         tab = activeTab.raw,
                         key = grp.key,
+                        sortBy = sort.sortBy,
+                        sortOrder = sort.sortOrder,
+                        shuffleSeed = sort.shuffleSeed,
                     ),
                 ).items
             } else {
                 when (activeTab) {
-                    MusicTab.Recommended -> recommended = session.api.fetchMusicRecommended(libraryId)
-                    MusicTab.Albums, MusicTab.Artists, MusicTab.Folders ->
-                        groups = session.api.fetchMusicGroups(libraryId, activeTab.raw).items
-                    MusicTab.Songs, MusicTab.Videos ->
-                        tracks = session.api.fetchMusicTracks(MusicTrackQuery(libraryId, activeTab.raw)).items
-                    MusicTab.Playlists ->
-                        playlists = session.api.fetchMusicPlaylists(libraryId)
+                    MusicTab.Recommended -> {
+                        val rec = session.api.fetchMusicRecommended(libraryId)
+                        recommended = rec
+                        fallbackLatestAlbums = if (rec.resolvedLatestAlbums.isEmpty()) {
+                            runCatching {
+                                session.api.fetchMusicGroups(
+                                    parentId = libraryId,
+                                    tab = "albums",
+                                    sortBy = "DateCreated",
+                                    sortOrder = "Descending",
+                                    limit = 16,
+                                ).items
+                            }.getOrDefault(emptyList())
+                        } else {
+                            emptyList()
+                        }
+                    }
+                    MusicTab.Albums, MusicTab.Artists, MusicTab.Folders -> {
+                        val resp = session.api.fetchMusicGroups(
+                            parentId = libraryId,
+                            tab = activeTab.raw,
+                            sortBy = sort.sortBy,
+                            sortOrder = sort.sortOrder,
+                            shuffleSeed = sort.shuffleSeed,
+                        )
+                        groups = if (activeTab == MusicTab.Folders) resp.resolvedFolders else resp.items
+                    }
+                    MusicTab.Songs, MusicTab.Videos -> {
+                        val resp = session.api.fetchMusicTracks(
+                            MusicTrackQuery(
+                                parentId = libraryId,
+                                tab = activeTab.raw,
+                                sortBy = sort.sortBy,
+                                sortOrder = sort.sortOrder,
+                                shuffleSeed = sort.shuffleSeed,
+                            ),
+                        )
+                        tracks = if (activeTab == MusicTab.Videos && resp.videos.isNotEmpty() && resp.items.isEmpty()) {
+                            resp.videos
+                        } else {
+                            resp.items
+                        }
+                    }
+                    MusicTab.Playlists -> {
+                        val fetched = session.api.fetchMusicGroups(
+                            parentId = libraryId,
+                            tab = "playlists",
+                            sortBy = sort.sortBy,
+                            sortOrder = sort.sortOrder,
+                            limit = 100,
+                            shuffleSeed = sort.shuffleSeed,
+                        ).resolvedPlaylists
+                        playlists = when (sort.sortBy) {
+                            "SortName" -> if (sort.sortOrder == "Ascending") {
+                                fetched.sortedBy { it.name.lowercase() }
+                            } else {
+                                fetched.sortedByDescending { it.name.lowercase() }
+                            }
+                            "Random" -> fetched.shuffled(kotlin.random.Random(sort.shuffleSeed?.toIntOrNull() ?: 0))
+                            else -> if (sort.sortOrder == "Ascending") fetched.reversed() else fetched
+                        }
+                    }
                 }
             }
         }
         loading = false
     }
 
-    LaunchedEffect(libraryId, activeTab, selectedGroup, ui.homeRefreshRevision) {
+    LaunchedEffect(libraryId, activeTab, selectedGroup, currentSort, ui.homeRefreshRevision) {
         loadContent()
     }
 
@@ -134,6 +209,51 @@ fun MusicLibraryScreen(
             }
         }
 
+        if (selectedGroup == null && activeTab != MusicTab.Recommended) {
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                item(key = "sort_label") {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Icon(Icons.AutoMirrored.Rounded.Sort, contentDescription = null, tint = OsmTokens.TextSecondary, modifier = Modifier.size(16.dp))
+                        Text("排序", style = MaterialTheme.typography.labelSmall, color = OsmTokens.TextSecondary)
+                    }
+                }
+                items(MusicSortOptions, key = { it.first }) { (key, label) ->
+                    val isSel = currentSort.sortBy == key
+                    FilterChip(
+                        selected = isSel,
+                        onClick = {
+                            val seed = if (key == "Random") kotlin.random.Random.nextInt(1, 999_999).toString() else null
+                            sortByTab[activeTab] = currentSort.copy(sortBy = key, shuffleSeed = seed)
+                        },
+                        label = { Text(label, style = MaterialTheme.typography.labelSmall) },
+                    )
+                }
+                if (currentSort.sortBy != "Random") {
+                    item(key = "sort_order") {
+                        val isAsc = currentSort.sortOrder == "Ascending"
+                        AssistChip(
+                            onClick = {
+                                sortByTab[activeTab] = currentSort.copy(
+                                    sortOrder = if (isAsc) "Descending" else "Ascending",
+                                )
+                            },
+                            label = {
+                                Text(
+                                    if (isAsc) "升序 ↑" else "降序 ↓",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = accent,
+                                )
+                            },
+                        )
+                    }
+                }
+            }
+        }
+
         if (loading) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator(color = accent)
@@ -177,30 +297,67 @@ fun MusicLibraryScreen(
                     }
                 } else if (activeTab == MusicTab.Recommended) {
                     val rec = recommended
-                    if (rec != null) {
-                        if (rec.recentAlbums.isNotEmpty()) {
-                            item { OsmSectionHeader(title = "最近专辑") }
-                            item {
-                                LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                    items(rec.recentAlbums, key = { it.key }) { album ->
-                                        MusicGroupCard(album, session) {
-                                            activeTab = MusicTab.Albums
-                                            selectedGroup = album
-                                        }
+                    val latestAlbums = rec?.resolvedLatestAlbums.orEmpty().ifEmpty { fallbackLatestAlbums }
+                    if (latestAlbums.isNotEmpty()) {
+                        item(key = "music_rec_latest_header") {
+                            OsmSectionHeader(
+                                title = "最新专辑",
+                                actionLabel = "全部专辑",
+                                onActionClick = { activeTab = MusicTab.Albums; selectedGroup = null },
+                            )
+                        }
+                        item(key = "music_rec_latest_row") {
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                items(latestAlbums, key = { "latest-album-${it.key.ifBlank { it.name }}" }) { album ->
+                                    MusicGroupCard(album, session) {
+                                        activeTab = MusicTab.Albums
+                                        selectedGroup = album
                                     }
                                 }
                             }
                         }
+                    }
+                    if (rec != null) {
+                        val recentTracks = rec.resolvedRecentTracks
+                        if (recentTracks.isNotEmpty()) {
+                            item(key = "music_rec_recent_header") { OsmSectionHeader(title = "最近听的") }
+                            itemsIndexed(recentTracks, key = { _, t -> "recent-${t.id}" }) { idx, track ->
+                                MusicTrackRow(
+                                    track = track,
+                                    session = session,
+                                    onPlay = { appState.musicController.playTracks(recentTracks, idx) },
+                                    onAddToPlaylist = {
+                                        scope.launch {
+                                            playlists = runCatching { session.api.fetchMusicPlaylists(libraryId) }.getOrDefault(emptyList())
+                                            trackForPlaylist = track
+                                        }
+                                    },
+                                    onDelete = null,
+                                )
+                            }
+                        }
                         if (rec.frequent.isNotEmpty()) {
-                            item { OsmSectionHeader(title = "常听单曲") }
+                            item(key = "music_rec_freq_header") { OsmSectionHeader(title = "常听单曲") }
                             itemsIndexed(rec.frequent, key = { _, t -> "freq-${t.id}" }) { idx, track ->
                                 MusicTrackRow(
                                     track = track,
                                     session = session,
                                     onPlay = { appState.musicController.playTracks(rec.frequent, idx) },
-                                    onAddToPlaylist = { trackForPlaylist = track },
+                                    onAddToPlaylist = {
+                                        scope.launch {
+                                            playlists = runCatching { session.api.fetchMusicPlaylists(libraryId) }.getOrDefault(emptyList())
+                                            trackForPlaylist = track
+                                        }
+                                    },
                                     onDelete = null,
                                 )
+                            }
+                        }
+                    }
+                    if (latestAlbums.isEmpty() && rec?.resolvedRecentTracks.isNullOrEmpty() && rec?.frequent.isNullOrEmpty()) {
+                        item {
+                            Box(modifier = Modifier.fillMaxWidth().padding(vertical = 48.dp), contentAlignment = Alignment.Center) {
+                                Text("暂无音乐推荐内容", color = OsmTokens.TextSecondary)
                             }
                         }
                     }
@@ -215,7 +372,7 @@ fun MusicLibraryScreen(
                                 Spacer(Modifier.width(12.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(pl.name, color = OsmTokens.TextPrimary, fontWeight = FontWeight.SemiBold)
-                                    Text("${pl.itemCount} 首", color = OsmTokens.TextSecondary, style = MaterialTheme.typography.labelSmall)
+                                    Text("${pl.resolvedCount} 首", color = OsmTokens.TextSecondary, style = MaterialTheme.typography.labelSmall)
                                 }
                                 IconButton(
                                     onClick = {
@@ -231,32 +388,29 @@ fun MusicLibraryScreen(
                         }
                     }
                 } else {
-                    items(groups, key = { it.key }) { group ->
+                    items(groups, key = { it.key.ifBlank { it.name } }) { group ->
                         OsmGlassSurface(
                             modifier = Modifier.fillMaxWidth().clickable { selectedGroup = group },
                             cornerRadius = 16.dp,
                         ) {
                             Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                                val cover = group.coverItemId?.let {
-                                    PlaybackAddressResolver.itemPrimaryImageUrlById(
-                                        it,
-                                        group.coverImageTag,
-                                        session.resolvedEndpoint,
-                                        session.accessToken,
-                                        200,
-                                    )
-                                }
+                                val cover = PlaybackAddressResolver.musicArtworkUrl(
+                                    group = group,
+                                    serverEndpoint = session.resolvedEndpoint,
+                                    accessToken = session.accessToken,
+                                    maxWidth = 240,
+                                )
                                 OsmRemoteImage(
                                     url = cover,
                                     scope = session.scope,
                                     contentDescription = group.name,
-                                    placeholderIcon = Icons.Rounded.Album,
+                                    placeholderIcon = if (activeTab == MusicTab.Artists) Icons.Rounded.Person else Icons.Rounded.Album,
                                     modifier = Modifier.size(52.dp).clip(RoundedCornerShape(10.dp)),
                                 )
                                 Spacer(Modifier.width(12.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(group.name, color = OsmTokens.TextPrimary, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    Text(group.subtitle ?: "${group.itemCount} 首", color = OsmTokens.TextSecondary, style = MaterialTheme.typography.labelSmall)
+                                    Text(group.resolvedSubtitle ?: "${group.resolvedCount} 首", color = OsmTokens.TextSecondary, style = MaterialTheme.typography.labelSmall)
                                 }
                                 Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = OsmTokens.TextSecondary)
                             }
@@ -333,20 +487,23 @@ private fun MusicGroupCard(
     session: com.onestopmedia.osm.android.state.ActiveSession,
     onClick: () -> Unit,
 ) {
-    Column(modifier = Modifier.width(120.dp).clickable(onClick = onClick)) {
-        val cover = group.coverItemId?.let {
-            PlaybackAddressResolver.itemPrimaryImageUrlById(it, group.coverImageTag, session.resolvedEndpoint, session.accessToken, 300)
-        }
+    Column(modifier = Modifier.width(124.dp).clickable(onClick = onClick)) {
+        val cover = PlaybackAddressResolver.musicArtworkUrl(
+            group = group,
+            serverEndpoint = session.resolvedEndpoint,
+            accessToken = session.accessToken,
+            maxWidth = 320,
+        )
         OsmRemoteImage(
             url = cover,
             scope = session.scope,
             contentDescription = group.name,
             placeholderIcon = Icons.Rounded.Album,
-            modifier = Modifier.size(120.dp).clip(RoundedCornerShape(14.dp)),
+            modifier = Modifier.size(124.dp).clip(RoundedCornerShape(14.dp)),
         )
         Spacer(Modifier.height(6.dp))
-        Text(group.name, color = OsmTokens.TextPrimary, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        Text(group.subtitle ?: "${group.itemCount} 首", color = OsmTokens.TextSecondary, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+        Text(group.name, color = OsmTokens.TextPrimary, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(group.resolvedSubtitle ?: "${group.resolvedCount} 首", color = OsmTokens.TextSecondary, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
