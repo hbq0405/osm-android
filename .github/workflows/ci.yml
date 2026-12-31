@@ -139,16 +139,27 @@ jobs:
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
           VER="${TAG#v}"
-          gh release create "$TAG" --verify-tag --title "OSM Android ${TAG}" --generate-notes \
-            "osm-android-${VER}.apk" update.json SHA256SUMS.txt THIRD_PARTY_NOTICES.md
+          ASSETS=("osm-android-${VER}.apk" update.json SHA256SUMS.txt)
+          if [[ -f THIRD_PARTY_NOTICES.md ]]; then
+            ASSETS+=(THIRD_PARTY_NOTICES.md)
+          fi
+          TAG_BODY="$(git tag -l --format='%(contents)' "$TAG" | sed -e '/^[[:space:]]*$/d' | head -n 1 || true)"
+          if [[ -n "$TAG_BODY" ]]; then
+            gh release create "$TAG" --verify-tag --title "OSM Android ${TAG}" --notes-from-tag "${ASSETS[@]}"
+          else
+            gh release create "$TAG" --verify-tag --title "OSM Android ${TAG}" --generate-notes "${ASSETS[@]}"
+          fi
 
       - name: Notify Telegram (when configured)
-        if: ${{ secrets.TELEGRAM_TOKEN != '' && secrets.TELEGRAM_TO != '' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_TO: ${{ secrets.TELEGRAM_TO }}
         run: |
           set -euo pipefail
+          if [[ -z "${TELEGRAM_TOKEN:-}" || -z "${TELEGRAM_TO:-}" ]]; then
+            echo "Skipping Telegram notification: TELEGRAM_TOKEN or TELEGRAM_TO is not configured."
+            exit 0
+          fi
           gh release view --json name,tagName,url,body,isDraft -- "${GITHUB_REF_NAME}" \
             | python3 scripts/send-tg-release-notify.py --input -
