@@ -37,7 +37,7 @@ android {
         if (!signingFilePath.isNullOrBlank()) {
             create("release") {
                 val props = Properties()
-                file(signingFilePath).inputStream().use { props.load(it) }
+                file(signingFilePath).reader(Charsets.UTF_8).use { props.load(it) }
                 storeFile = file(props.getProperty("storeFile"))
                 storePassword = props.getProperty("storePassword")
                 keyAlias = props.getProperty("keyAlias")

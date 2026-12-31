@@ -23,7 +23,9 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
 
       - name: Run Unit Tests
-        run: ./gradlew testDebugUnitTest
+        run: |
+          ./gradlew testDebugUnitTest
+          python3 -m unittest scripts/test_send_tg_release_notify.py
 
       - name: Run Android Lint
         run: ./gradlew lintDebug
@@ -53,55 +55,100 @@ jobs:
           java-version: 21
       - uses: gradle/actions/setup-gradle@v4
 
-      - name: Decode Signing Keystore (when configured)
-        if: ${{ secrets.OSM_ANDROID_KEYSTORE_BASE64 != '' }}
+      - name: Verify & Decode Release Signing Keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.OSM_ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.OSM_ANDROID_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.OSM_ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.OSM_ANDROID_KEY_PASSWORD }}
         run: |
-          echo "${{ secrets.OSM_ANDROID_KEYSTORE_BASE64 }}" | base64 -d > release.jks
-          cat <<EOF > signing.properties
-          storeFile=${{ github.workspace }}/release.jks
-          storePassword=${{ secrets.OSM_ANDROID_STORE_PASSWORD }}
-          keyAlias=${{ secrets.OSM_ANDROID_KEY_ALIAS }}
-          keyPassword=${{ secrets.OSM_ANDROID_KEY_PASSWORD }}
+          set -euo pipefail
+          if [[ -z "$KEYSTORE_B64" || -z "$STORE_PASS" || -z "$KEY_ALIAS" || -z "$KEY_PASS" ]]; then
+            echo "ERROR: Missing required release signing secrets (OSM_ANDROID_KEYSTORE_BASE64, OSM_ANDROID_STORE_PASSWORD, OSM_ANDROID_KEY_ALIAS, OSM_ANDROID_KEY_PASSWORD)." >&2
+            exit 1
+          fi
+          umask 077
+          printf '%s' "$KEYSTORE_B64" | base64 -d > "${GITHUB_WORKSPACE}/release.jks"
+          cat <<EOF > "${GITHUB_WORKSPACE}/signing.properties"
+          storeFile=${GITHUB_WORKSPACE}/release.jks
+          storePassword=${STORE_PASS}
+          keyAlias=${KEY_ALIAS}
+          keyPassword=${KEY_PASS}
           EOF
 
-      - name: Assemble Release APK
+      - name: Assemble Signed Release APK
         env:
-          OSM_ANDROID_SIGNING_PROPERTIES: ${{ secrets.OSM_ANDROID_KEYSTORE_BASE64 != '' && format('{0}/signing.properties', github.workspace) || '' }}
+          OSM_ANDROID_SIGNING_PROPERTIES: ${{ github.workspace }}/signing.properties
         run: ./gradlew assembleRelease
+
+      - name: Clean Up Temporary Signing Files
+        if: always()
+        run: rm -f "${GITHUB_WORKSPACE}/release.jks" "${GITHUB_WORKSPACE}/signing.properties"
 
       - name: Prepare Release Metadata & Checksums
         run: |
+          set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
           VER="${TAG#v}"
-          APK_SRC=$(ls app/build/outputs/apk/release/*.apk | head -n 1)
+          APK_SRC="app/build/outputs/apk/release/app-release.apk"
+          if [[ ! -f "$APK_SRC" ]]; then
+            echo "ERROR: Expected signed release APK at ${APK_SRC}; refusing to publish an unsigned APK." >&2
+            exit 1
+          fi
           APK_OUT="osm-android-${VER}.apk"
           cp "$APK_SRC" "$APK_OUT"
           SHA=$(sha256sum "$APK_OUT" | awk '{print $1}')
           SIZE=$(stat -c%s "$APK_OUT")
           echo "${SHA}  ${APK_OUT}" > SHA256SUMS.txt
-          cat <<EOF > update.json
-          {
-            "version": "${VER}",
-            "version_code": 1,
-            "url": "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${APK_OUT}",
-            "sha256": "${SHA}",
-            "size": ${SIZE},
-            "notes": "OSM Android ${TAG}"
+          VERSION_CODE=$(python3 - <<'PY'
+          import re
+          from pathlib import Path
+          text = Path("app/build.gradle.kts").read_text(encoding="utf-8")
+          match = re.search(r"^\s*versionCode\s*=\s*(\d+)\s*$", text, re.MULTILINE)
+          if not match:
+              raise SystemExit("ERROR: Failed to parse versionCode from app/build.gradle.kts")
+          print(match.group(1))
+          PY
+          )
+          TAG="$TAG" VER="$VER" APK_OUT="$APK_OUT" SHA="$SHA" SIZE="$SIZE" VERSION_CODE="$VERSION_CODE" \
+            GITHUB_REPOSITORY="$GITHUB_REPOSITORY" python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          tag = os.environ["TAG"]
+          ver = os.environ["VER"]
+          apk_out = os.environ["APK_OUT"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          payload = {
+              "version": ver,
+              "version_code": int(os.environ["VERSION_CODE"]),
+              "url": f"https://github.com/{repo}/releases/download/{tag}/{apk_out}",
+              "sha256": os.environ["SHA"],
+              "size": int(os.environ["SIZE"]),
+              "notes": f"OSM Android {tag}",
           }
-          EOF
+          Path("update.json").write_text(
+              json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+              encoding="utf-8",
+          )
+          PY
 
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
           VER="${TAG#v}"
           gh release create "$TAG" --verify-tag --title "OSM Android ${TAG}" --generate-notes \
             "osm-android-${VER}.apk" update.json SHA256SUMS.txt THIRD_PARTY_NOTICES.md
 
-      - name: Notify Telegram (optional)
-        if: ${{ secrets.TG_BOT_TOKEN != '' && secrets.TG_CHAT_ID != '' }}
+      - name: Notify Telegram (when configured)
+        if: ${{ secrets.TELEGRAM_TOKEN != '' && secrets.TELEGRAM_TO != '' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_TO: ${{ secrets.TELEGRAM_TO }}
         run: |
-          curl -sS -X POST "https://api.telegram.org/bot${{ secrets.TG_BOT_TOKEN }}/sendMessage" \
-            -d chat_id="${{ secrets.TG_CHAT_ID }}" \
-            --data-urlencode "text=OSM Android ${GITHUB_REF_NAME} 已发布：https://github.com/${GITHUB_REPOSITORY}/releases/tag/${GITHUB_REF_NAME}"
+          set -euo pipefail
+          gh release view --json name,tagName,url,body,isDraft -- "${GITHUB_REF_NAME}" \
+            | python3 scripts/send-tg-release-notify.py --input -
