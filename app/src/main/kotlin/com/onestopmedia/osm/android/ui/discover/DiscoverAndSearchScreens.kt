@@ -144,9 +144,11 @@ fun DiscoverScreen(
                                 .aspectRatio(2f / 3f)
                                 .clip(RoundedCornerShape(14.dp)),
                         ) {
-                            val posterUrl = discItem.posterUrl?.let {
-                                PlaybackAddressResolver.resolveAbsoluteUrl(it, session.resolvedEndpoint)
-                            }
+                            val posterUrl = PlaybackAddressResolver.discoveryImageUrl(
+                                rawPathOrUrl = discItem.posterUrl,
+                                serverEndpoint = session.resolvedEndpoint,
+                                size = "w342",
+                            )
                             OsmRemoteImage(
                                 url = posterUrl,
                                 scope = session.scope,
@@ -238,10 +240,51 @@ fun DiscoveryDetailAndResourcesSheet(
             contentPadding = PaddingValues(bottom = 28.dp),
         ) {
             item {
-                Text(item.title, style = MaterialTheme.typography.titleLarge, color = OsmTokens.TextPrimary, fontWeight = FontWeight.Bold)
-                if (!item.overview.isNullOrBlank()) {
-                    Spacer(Modifier.height(4.dp))
-                    Text(item.overview!!, style = MaterialTheme.typography.bodySmall, color = OsmTokens.TextSecondary)
+                val detailPosterUrl = PlaybackAddressResolver.discoveryImageUrl(
+                    rawPathOrUrl = selectedSeason?.resolvedPosterUrl ?: item.posterUrl ?: seriesInfo?.resolvedPosterUrl,
+                    serverEndpoint = session.resolvedEndpoint,
+                    size = "w342",
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    if (detailPosterUrl != null) {
+                        OsmRemoteImage(
+                            url = detailPosterUrl,
+                            scope = session.scope,
+                            contentDescription = item.title,
+                            modifier = Modifier
+                                .size(width = 84.dp, height = 126.dp)
+                                .clip(RoundedCornerShape(12.dp)),
+                        )
+                    }
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(item.title, style = MaterialTheme.typography.titleLarge, color = OsmTokens.TextPrimary, fontWeight = FontWeight.Bold)
+                        val meta = listOfNotNull(
+                            item.discoveryKind.label,
+                            item.year,
+                            item.rating?.let { "★ %.1f".format(it) },
+                        ).joinToString(" · ")
+                        if (meta.isNotBlank()) {
+                            Text(meta, style = MaterialTheme.typography.labelMedium, color = OsmTokens.TextSecondary)
+                        }
+                        val overviewText = item.overview?.takeIf { it.isNotBlank() }
+                            ?: seriesInfo?.overview?.takeIf { it.isNotBlank() }
+                        if (overviewText != null) {
+                            Text(
+                                overviewText,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = OsmTokens.TextSecondary,
+                                maxLines = 5,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
                 }
             }
             if (!seriesInfo?.seasons.isNullOrEmpty()) {
@@ -447,9 +490,21 @@ fun GlobalSearchSheet(
                         item { Text("影视探索 (${discoveryResults.size})", style = MaterialTheme.typography.titleSmall, color = OsmTokens.Sky) }
                         items(discoveryResults.take(15), key = { it.id }) { disc ->
                             OsmGlassSurface(modifier = Modifier.fillMaxWidth(), cornerRadius = 14.dp) {
-                                Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Row(modifier = Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    val discPoster = PlaybackAddressResolver.discoveryImageUrl(
+                                        rawPathOrUrl = disc.posterUrl,
+                                        serverEndpoint = session.resolvedEndpoint,
+                                        size = "w185",
+                                    )
+                                    OsmRemoteImage(
+                                        url = discPoster,
+                                        scope = session.scope,
+                                        contentDescription = disc.title,
+                                        modifier = Modifier.size(48.dp, 68.dp).clip(RoundedCornerShape(8.dp)),
+                                    )
+                                    Spacer(Modifier.width(12.dp))
                                     Column(modifier = Modifier.weight(1f)) {
-                                        Text(disc.title, color = OsmTokens.TextPrimary, fontWeight = FontWeight.Medium)
+                                        Text(disc.title, color = OsmTokens.TextPrimary, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                         Text(
                                             listOfNotNull(disc.discoveryKind.label, disc.year, if (disc.inLibrary) "已入库" else "可订阅").joinToString(" · "),
                                             color = OsmTokens.TextSecondary,

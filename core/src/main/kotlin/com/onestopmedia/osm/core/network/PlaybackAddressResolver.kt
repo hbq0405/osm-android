@@ -46,6 +46,7 @@ object PlaybackAddressResolver {
     ): ResolvedPlaybackRequest {
         val rawCandidate = when {
             !transcodeDirectStreamUrl.isNullOrBlank() -> transcodeDirectStreamUrl
+            source.isBlurayIso && !source.path.isNullOrBlank() -> source.path
             !source.directStreamUrl.isNullOrBlank() -> source.directStreamUrl
             else -> "/api/tv/Videos/${encodeSegment(itemId)}/stream?Static=true&MediaSourceId=${encodeQuery(source.id)}&PlaySessionId=${encodeQuery(playSessionId)}"
         }
@@ -382,6 +383,49 @@ object PlaybackAddressResolver {
         }
         val assetId = person.coverAssetId?.takeIf { it > 0 } ?: return null
         return photoImageUrl(assetId, serverEndpoint, accessToken, userId, size = "small")
+    }
+
+    /**
+     * Resolves TMDB / OSM discovery image URLs through the OSM `/api/image_proxy` endpoint,
+     * aligning with OSM Web so TMDB relative paths (`/xxx.jpg`) and external TMDB URLs never 404
+     * against the OSM origin or bypass the server proxy.
+     */
+    fun discoveryImageUrl(
+        rawPathOrUrl: String?,
+        serverEndpoint: String,
+        size: String = "w342",
+    ): String? {
+        val raw = rawPathOrUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        if (serverEndpoint.isBlank()) return null
+        val base = OsmUrlNormalizer.normalizeBaseUrl(serverEndpoint)
+        if (base.isBlank()) return null
+
+        if (raw.startsWith("/api/image_proxy", ignoreCase = true)) {
+            return "$base$raw"
+        }
+        if (raw.startsWith("api/image_proxy", ignoreCase = true)) {
+            return "$base/$raw"
+        }
+        if (raw.startsWith("$base/api/image_proxy", ignoreCase = true)) {
+            return raw
+        }
+        val parsedRaw = OsmUrlNormalizer.parseUri(raw)
+        if (parsedRaw != null &&
+            isSameOriginWithServer(raw, base) &&
+            parsedRaw.rawPath.orEmpty().startsWith("/api/image_proxy", ignoreCase = true)
+        ) {
+            val query = parsedRaw.rawQuery?.takeIf { it.isNotEmpty() }?.let { "?$it" }.orEmpty()
+            return "$base${parsedRaw.rawPath}$query"
+        }
+
+        if (raw.startsWith("http://", ignoreCase = true) || raw.startsWith("https://", ignoreCase = true)) {
+            return "$base/api/image_proxy?url=${encodeQuery(raw)}"
+        }
+
+        val cleanSize = size.trim().ifEmpty { "w342" }
+        val normalizedPath = if (raw.startsWith("/")) raw else "/$raw"
+        val tmdbUrl = "https://image.tmdb.org/t/p/$cleanSize$normalizedPath"
+        return "$base/api/image_proxy?url=${encodeQuery(tmdbUrl)}"
     }
 
     private fun appendTokenIfSameOrigin(url: String, serverEndpoint: String, accessToken: String): String {

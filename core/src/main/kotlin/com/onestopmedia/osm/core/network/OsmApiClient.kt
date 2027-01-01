@@ -1061,9 +1061,10 @@ class OsmApiClient(
                 originalTitle = obj["original_title"]?.jsonPrimitive?.contentOrNull
                     ?: obj["original_name"]?.jsonPrimitive?.contentOrNull,
                 overview = obj["overview"]?.jsonPrimitive?.contentOrNull,
-                posterUrl = obj["poster_url"]?.jsonPrimitive?.contentOrNull
-                    ?: obj["poster_path"]?.jsonPrimitive?.contentOrNull,
-                backdropUrl = obj["backdrop_url"]?.jsonPrimitive?.contentOrNull,
+                posterUrl = obj["poster_url"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                    ?: obj["poster_path"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() },
+                backdropUrl = obj["backdrop_url"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                    ?: obj["backdrop_path"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() },
                 year = obj["year"]?.jsonPrimitive?.contentOrNull
                     ?: obj["release_date"]?.jsonPrimitive?.contentOrNull?.take(4)
                     ?: obj["first_air_date"]?.jsonPrimitive?.contentOrNull?.take(4),

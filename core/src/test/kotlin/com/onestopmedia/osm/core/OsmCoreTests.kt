@@ -696,4 +696,176 @@ class OsmCoreTests {
             server.shutdown()
         }
     }
+
+    @Test
+    fun blurayIsoDetectionAndPlaybackAddressResolver_preferStrmIsoPathWithStrictTokenIsolation() {
+        val identity = OsmClientIdentity(version = "0.1.1")
+
+        // Query-stripped .iso detection on both directStreamUrl and path
+        val queryDirectIso = MediaSource(
+            id = "src-query-iso",
+            directStreamUrl = "/api/tv/Videos/item-99/stream.iso?Static=true&MediaSourceId=src-query-iso",
+        )
+        assertTrue(queryDirectIso.isBlurayIso)
+
+        val queryPathIso = MediaSource(
+            id = "src-strm-iso",
+            path = "https://cdn115.example.net/movies/citizen.ISO?sign=xyz&t=123",
+            directStreamUrl = "/api/tv/Videos/item-99/original.strm?Static=true",
+            container = "strm",
+        )
+        assertTrue(queryPathIso.isBlurayIso)
+
+        val falsePositiveQuery = MediaSource(
+            id = "src-mkv",
+            path = "/mnt/media/movie.mkv",
+            directStreamUrl = "/api/tv/Videos/item-99/stream.mkv?hint=fake.iso",
+            container = "mkv",
+        )
+        assertFalse(falsePositiveQuery.isBlurayIso)
+
+        // External STRM .iso: prefer source.path over directStreamUrl and never leak credentials cross-origin
+        val strmReq = PlaybackAddressResolver.resolveVideoRequest(
+            itemId = "item-99",
+            source = queryPathIso,
+            playSessionId = "ps-iso",
+            serverEndpoint = "https://media.example.com",
+            accessToken = "top-secret-token",
+            identity = identity,
+        )
+        assertEquals("https://cdn115.example.net/movies/citizen.ISO?sign=xyz&t=123", strmReq.url)
+        assertFalse(strmReq.isSameOriginServer)
+        assertTrue(strmReq.isDirectPlay)
+        assertEquals(identity.userAgent, strmReq.headers["User-Agent"])
+        assertNull(strmReq.headers["X-Emby-Token"])
+        assertNull(strmReq.headers["X-Emby-Authorization"])
+        assertNull(strmReq.headers["Authorization"])
+        assertNull(strmReq.headers["Cookie"])
+
+        // When source.path is absent on an ISO source, fall back to directStreamUrl
+        val serverIsoReq = PlaybackAddressResolver.resolveVideoRequest(
+            itemId = "item-99",
+            source = queryDirectIso,
+            playSessionId = "ps-iso",
+            serverEndpoint = "https://media.example.com",
+            accessToken = "top-secret-token",
+            identity = identity,
+        )
+        assertEquals(
+            "https://media.example.com/api/tv/Videos/item-99/stream.iso?Static=true&MediaSourceId=src-query-iso",
+            serverIsoReq.url,
+        )
+        assertTrue(serverIsoReq.isSameOriginServer)
+        assertEquals("top-secret-token", serverIsoReq.headers["X-Emby-Token"])
+
+        // Transcoded playback must override source.path and clear blurayPlaylist
+        val transcodeReq = PlaybackAddressResolver.resolveVideoRequest(
+            itemId = "item-99",
+            source = queryPathIso.copy(blurayPlaylist = 6),
+            playSessionId = "ps-iso",
+            serverEndpoint = "https://media.example.com",
+            accessToken = "top-secret-token",
+            identity = identity,
+            transcodeDirectStreamUrl = "/api/tv/Transcodes/tx-1/master.m3u8",
+        )
+        assertEquals("https://media.example.com/api/tv/Transcodes/tx-1/master.m3u8", transcodeReq.url)
+        assertFalse(transcodeReq.isDirectPlay)
+        assertNull(transcodeReq.blurayPlaylist)
+    }
+
+    @Test
+    fun discoveryImageUrl_routesAllBranchesThroughOsmImageProxy() = runTest {
+        val base = "https://osm.example.com"
+
+        // Empty / null / blank -> null
+        assertNull(PlaybackAddressResolver.discoveryImageUrl(null, base))
+        assertNull(PlaybackAddressResolver.discoveryImageUrl("", base))
+        assertNull(PlaybackAddressResolver.discoveryImageUrl("   ", base))
+        assertNull(PlaybackAddressResolver.discoveryImageUrl("/abc.jpg", ""))
+
+        // TMDB relative path -> https://image.tmdb.org/t/p/{size}{path} wrapped in /api/image_proxy
+        assertEquals(
+            "$base/api/image_proxy?url=https%3A%2F%2Fimage.tmdb.org%2Ft%2Fp%2Fw342%2Fabc.jpg",
+            PlaybackAddressResolver.discoveryImageUrl("/abc.jpg", "$base/"),
+        )
+        assertEquals(
+            "$base/api/image_proxy?url=https%3A%2F%2Fimage.tmdb.org%2Ft%2Fp%2Fw185%2Fthumb.png",
+            PlaybackAddressResolver.discoveryImageUrl("/thumb.png", base, size = "w185"),
+        )
+
+        // External http(s) URL -> wrapped in /api/image_proxy
+        assertEquals(
+            "$base/api/image_proxy?url=https%3A%2F%2Fimage.tmdb.org%2Ft%2Fp%2Foriginal%2Fxyz.jpg",
+            PlaybackAddressResolver.discoveryImageUrl("https://image.tmdb.org/t/p/original/xyz.jpg", base),
+        )
+
+        // Already /api/image_proxy relative or absolute -> normalized without double wrapping
+        assertEquals(
+            "$base/api/image_proxy?url=https%3A%2F%2Fimage.tmdb.org%2Ft%2Fp%2Fw342%2Fabc.jpg",
+            PlaybackAddressResolver.discoveryImageUrl(
+                "/api/image_proxy?url=https%3A%2F%2Fimage.tmdb.org%2Ft%2Fp%2Fw342%2Fabc.jpg",
+                base,
+            ),
+        )
+        assertEquals(
+            "$base/api/image_proxy?url=https%3A%2F%2Fimage.tmdb.org%2Ft%2Fp%2Fw342%2Fabc.jpg",
+            PlaybackAddressResolver.discoveryImageUrl(
+                "$base/api/image_proxy?url=https%3A%2F%2Fimage.tmdb.org%2Ft%2Fp%2Fw342%2Fabc.jpg",
+                base,
+            ),
+        )
+
+        // Verify OsmApiClient parses poster_path & backdrop_path on DiscoveryItem and DiscoverySeason
+        val server = MockWebServer()
+        server.start()
+        try {
+            val srvBase = server.url("").toString().trimEnd('/')
+            val api = OsmApiClient(serverEntry = srvBase, accessToken = "tok-d", userId = "u1")
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """
+                    {
+                      "results": [
+                        {
+                          "tmdb_id": "550",
+                          "title": "搏击俱乐部",
+                          "poster_url": "",
+                          "poster_path": "/pB8BM7pdSp6B6Ih7QZ4DrQ3PmJK.jpg",
+                          "backdrop_path": "/hZkgoQYus5vegHoetLkCJzb17zJ.jpg",
+                          "release_date": "1999-10-15",
+                          "vote_average": 8.4
+                        }
+                      ],
+                      "total_pages": 1
+                    }
+                    """.trimIndent(),
+                ),
+            )
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """
+                    {
+                      "tmdb_id": "1399",
+                      "title": "权力的游戏",
+                      "poster_path": "/series.jpg",
+                      "seasons": [
+                        {"season_number": 1, "name": "第 1 季", "episode_count": 10, "poster_path": "/s1.jpg"}
+                      ]
+                    }
+                    """.trimIndent(),
+                ),
+            )
+
+            val page = api.fetchDiscoveryPage(DiscoveryFilter(kind = DiscoveryKind.Movie), page = 1)
+            assertEquals(1, page.items.size)
+            assertEquals("/pB8BM7pdSp6B6Ih7QZ4DrQ3PmJK.jpg", page.items.first().posterUrl)
+            assertEquals("/hZkgoQYus5vegHoetLkCJzb17zJ.jpg", page.items.first().backdropUrl)
+
+            val series = api.fetchDiscoverySeries("1399")
+            assertEquals("/series.jpg", series.resolvedPosterUrl)
+            assertEquals("/s1.jpg", series.seasons.first().resolvedPosterUrl)
+        } finally {
+            server.shutdown()
+        }
+    }
 }

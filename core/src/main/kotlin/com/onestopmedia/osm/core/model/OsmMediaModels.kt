@@ -254,7 +254,15 @@ data class MediaSource(
     val isBlurayIso: Boolean
         get() = (blurayPlaylist != null && blurayPlaylist >= 0) ||
             container.equals("iso", ignoreCase = true) ||
-            (path ?: "").endsWith(".iso", ignoreCase = true)
+            hasIsoExtension(path) ||
+            hasIsoExtension(directStreamUrl)
+
+    companion object {
+        fun hasIsoExtension(raw: String?): Boolean {
+            val cleaned = raw?.trim()?.substringBefore('#')?.substringBefore('?') ?: return false
+            return cleaned.endsWith(".iso", ignoreCase = true)
+        }
+    }
 }
 
 enum class RatingSource(val label: String) {

@@ -13,6 +13,7 @@ import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DecoderCounters
+import androidx.media3.exoplayer.ExoPlaybackException
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.ui.SubtitleView
@@ -77,6 +78,9 @@ class OsmPlayerSession(
     private var prevEpisodeItem: MediaItem? = null
     private val autoSkippedKeys = mutableSetOf<String>()
     private var liveChaptersRevision: Long = 0L
+    private var softwareVideoFallbackActive: Boolean = false
+    private var softwareVideoFallbackAttempted: Boolean = false
+    private var currentStreamSoftwareVideo: Boolean = false
 
     val exoPlayer: ExoPlayer? get() = createdPlayer?.exoPlayer
     val assHandler: AssHandler? get() = createdPlayer?.assHandler
@@ -103,6 +107,8 @@ class OsmPlayerSession(
             directLinkRecovery.reset()
             autoSkippedKeys.clear()
             liveChaptersRevision = 0L
+            softwareVideoFallbackActive = false
+            softwareVideoFallbackAttempted = false
             _state.update {
                 it.copy(
                     isLoading = true,
@@ -284,6 +290,8 @@ class OsmPlayerSession(
         )
 
         val sameOriginHeaders = api.identity.headers(api.accessToken)
+        val effectiveSoftwareVideo = prefsStore.softwareVideoPreferred(scope) || softwareVideoFallbackActive
+        currentStreamSoftwareVideo = effectiveSoftwareVideo
         releasePlayerOnly()
         val created = OsmExoPlayerFactory.create(
             context = context,
@@ -291,7 +299,7 @@ class OsmPlayerSession(
             serverOrigin = endpoint,
             userAgent = api.identity.userAgent,
             sameOriginHeaders = sameOriginHeaders,
-            softwareVideo = prefsStore.softwareVideoPreferred(scope),
+            softwareVideo = effectiveSoftwareVideo,
             softwareAudio = true,
             libassEnabled = _state.value.libassEnabled,
             durationMs = _state.value.durationMs,
@@ -299,10 +307,21 @@ class OsmPlayerSession(
         created.subtitleOffsetClock.milliseconds = _state.value.subtitleOffsetMs
         createdPlayer = created
 
-        val mediaItemBuilder = Media3Item.Builder().setUri(Uri.parse(resolved.url))
-        val blurayPlaylist = resolved.blurayPlaylist
-        if (blurayPlaylist != null && blurayPlaylist >= 0 && source.isBlurayIso) {
-            mediaItemBuilder.setTag(BlurayMediaSourceFactory.BlurayTag(blurayPlaylist, sameOriginHeaders))
+        val parsedUri = Uri.parse(resolved.url)
+        val mediaItemBuilder = Media3Item.Builder().setUri(parsedUri)
+        val isBlurayPlayback = transcodeUrl == null &&
+            (source.isBlurayIso || OsmMediaSource.hasIsoExtension(resolved.url) || BlurayMediaSourceFactory.isIsoUri(parsedUri))
+        if (isBlurayPlayback) {
+            val blurayPlaylist = resolved.blurayPlaylist ?: -1
+            val tagHeaders = if (resolved.isSameOriginServer) sameOriginHeaders else emptyMap()
+            mediaItemBuilder.setTag(
+                BlurayMediaSourceFactory.BlurayTag(
+                    blurayPlaylist,
+                    tagHeaders,
+                    source.videoStream?.width ?: 0,
+                    source.videoStream?.height ?: 0,
+                ),
+            )
         }
 
         // Attach external subtitle tracks
@@ -342,7 +361,7 @@ class OsmPlayerSession(
                 diagnostic = it.diagnostic.copy(
                     deliveryMode = when {
                         transcodeUrl != null -> "转码 (${transcodeMethod ?: "Server"})"
-                        source.isBlurayIso -> "蓝光 ISO 原盘"
+                        isBlurayPlayback -> "蓝光 ISO 原盘"
                         resolved.isSameOriginServer -> "同源直链"
                         else -> "外链 302 直链"
                     },
@@ -385,6 +404,50 @@ class OsmPlayerSession(
 
             override fun onPlayerError(error: PlaybackException) {
                 val isDirectPlay = _state.value.activeTranscodeSessionId == null
+                if (shouldFallbackToSoftwareVideo(
+                        error = error,
+                        isSoftwareVideoActive = currentStreamSoftwareVideo,
+                        hasAttemptedFallback = softwareVideoFallbackAttempted,
+                        isServerTranscode = !isDirectPlay,
+                    )
+                ) {
+                    val item = _state.value.item
+                    val source = _state.value.activeSource
+                    if (item != null && source != null) {
+                        softwareVideoFallbackAttempted = true
+                        softwareVideoFallbackActive = true
+                        val resumePositionMs = player.currentPosition.takeIf { it > 0L }
+                            ?: _state.value.positionMs.coerceAtLeast(0L)
+                        val resumePlayWhenReady = player.playWhenReady
+                        _state.update {
+                            it.copy(
+                                isBuffering = true,
+                                errorMessage = null,
+                                notice = SOFTWARE_FALLBACK_NOTICE,
+                            )
+                        }
+                        coroutineScope.launch {
+                            try {
+                                prepareStream(
+                                    item = item,
+                                    source = source,
+                                    playSessionId = _state.value.playSessionId,
+                                    quality = _state.value.quality,
+                                    startPositionMs = resumePositionMs,
+                                    playWhenReady = resumePlayWhenReady,
+                                )
+                            } catch (e: Exception) {
+                                _state.update {
+                                    it.copy(
+                                        isBuffering = false,
+                                        errorMessage = "软解回退失败：${e.message ?: "请检查网络或切换转码"}",
+                                    )
+                                }
+                            }
+                        }
+                        return
+                    }
+                }
                 if (OsmDirectLinkRecovery.isEligibleDirectLinkError(error, currentServerEndpoint, isDirectPlay)) {
                     val now = System.currentTimeMillis()
                     val backoffMs = directLinkRecovery.recordRetry(now)
@@ -616,6 +679,8 @@ class OsmPlayerSession(
         val source = _state.value.activeSource ?: return
         val pos = exoPlayer?.currentPosition ?: _state.value.positionMs
         val playing = exoPlayer?.playWhenReady ?: true
+        softwareVideoFallbackActive = false
+        softwareVideoFallbackAttempted = false
         _state.update { it.copy(quality = quality, isLoading = true) }
         coroutineScope.launch {
             stopActiveTranscode()
@@ -861,6 +926,42 @@ class OsmPlayerSession(
     }
 
     companion object {
+        const val SOFTWARE_FALLBACK_NOTICE = "硬解异常，已切换软解播放"
+
+        fun isVideoRendererDecodeError(error: PlaybackException): Boolean {
+            val exoError = error as? ExoPlaybackException ?: return false
+            if (exoError.type != ExoPlaybackException.TYPE_RENDERER) return false
+            val isDecoderFailure = when (exoError.errorCode) {
+                PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+                PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED,
+                PlaybackException.ERROR_CODE_DECODING_FAILED,
+                PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES,
+                PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
+                -> true
+                else -> false
+            }
+            if (!isDecoderFailure) return false
+            val mime = exoError.rendererFormat?.sampleMimeType
+            if (!mime.isNullOrBlank()) {
+                return MimeTypes.isVideo(mime)
+            }
+            val rendererName = exoError.rendererName.orEmpty().lowercase()
+            if (rendererName.contains("audio") || rendererName.contains("text") || rendererName.contains("subtitle")) {
+                return false
+            }
+            return rendererName.contains("video")
+        }
+
+        fun shouldFallbackToSoftwareVideo(
+            error: PlaybackException,
+            isSoftwareVideoActive: Boolean,
+            hasAttemptedFallback: Boolean,
+            isServerTranscode: Boolean,
+        ): Boolean {
+            if (isSoftwareVideoActive || hasAttemptedFallback || isServerTranscode) return false
+            return isVideoRendererDecodeError(error)
+        }
+
         fun classifyDecoder(decoderName: String): DecoderKind {
             val lower = decoderName.lowercase()
             if (lower.isBlank()) return DecoderKind.Pending

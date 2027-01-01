@@ -389,17 +389,30 @@ data class DiscoverySeason(
     @SerialName("episode_count") val episodeCount: Int = 0,
     @SerialName("air_date") val airDate: String? = null,
     @SerialName("poster_url") val posterUrl: String? = null,
+    @SerialName("poster_path") val posterPath: String? = null,
     @SerialName("in_library") val inLibrary: Boolean = false,
     val subscribed: Boolean = false,
-)
+) {
+    val resolvedPosterUrl: String?
+        get() = posterUrl?.takeIf { it.isNotBlank() } ?: posterPath?.takeIf { it.isNotBlank() }
+}
 
 @Serializable
 data class DiscoverySeries(
     @SerialName("tmdb_id") val tmdbId: String = "",
     val title: String = "",
     val overview: String? = null,
+    @SerialName("poster_url") val posterUrl: String? = null,
+    @SerialName("poster_path") val posterPath: String? = null,
+    @SerialName("backdrop_url") val backdropUrl: String? = null,
+    @SerialName("backdrop_path") val backdropPath: String? = null,
     val seasons: List<DiscoverySeason> = emptyList(),
-)
+) {
+    val resolvedPosterUrl: String?
+        get() = posterUrl?.takeIf { it.isNotBlank() } ?: posterPath?.takeIf { it.isNotBlank() }
+    val resolvedBackdropUrl: String?
+        get() = backdropUrl?.takeIf { it.isNotBlank() } ?: backdropPath?.takeIf { it.isNotBlank() }
+}
 
 @Serializable
 data class DiscoveryPerson(
@@ -407,7 +420,11 @@ data class DiscoveryPerson(
     val name: String = "",
     val role: String? = null,
     @SerialName("profile_url") val profileUrl: String? = null,
-)
+    @SerialName("profile_path") val profilePath: String? = null,
+) {
+    val resolvedProfileUrl: String?
+        get() = profileUrl?.takeIf { it.isNotBlank() } ?: profilePath?.takeIf { it.isNotBlank() }
+}
 
 @Serializable
 data class DiscoveryCredits(
