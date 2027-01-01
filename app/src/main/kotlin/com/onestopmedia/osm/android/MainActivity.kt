@@ -10,6 +10,7 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
@@ -18,6 +19,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.navigation.NavType
@@ -33,7 +35,10 @@ import com.onestopmedia.osm.android.ui.auth.AccountSwitcherSheet
 import com.onestopmedia.osm.android.ui.auth.LoginScreen
 import com.onestopmedia.osm.android.ui.detail.MediaDetailScreen
 import com.onestopmedia.osm.android.ui.detail.PersonDetailScreen
+import com.onestopmedia.osm.android.ui.discover.CloudResourcesScreen
 import com.onestopmedia.osm.android.ui.discover.DiscoverScreen
+import com.onestopmedia.osm.android.ui.discover.DiscoveryPersonScreen
+import com.onestopmedia.osm.android.ui.discover.DiscoveryTitleScreen
 import com.onestopmedia.osm.android.ui.discover.GlobalSearchSheet
 import com.onestopmedia.osm.android.ui.home.HomeScreen
 import com.onestopmedia.osm.android.ui.library.LibraryBrowserScreen
@@ -46,10 +51,13 @@ import com.onestopmedia.osm.android.ui.music.MusicNowPlayingSheet
 import com.onestopmedia.osm.android.ui.player.FullScreenPlayerScreen
 import com.onestopmedia.osm.android.ui.update.AppUpdateDialog
 import com.onestopmedia.osm.android.ui.webbridge.AdminWebBridgeScreen
+import com.onestopmedia.osm.core.model.DiscoveryItem
+import com.onestopmedia.osm.core.model.DiscoveryPerson
 import com.onestopmedia.osm.core.network.OsmApiClient
 import com.onestopmedia.osm.designsystem.*
 import com.onestopmedia.osm.player.OsmPipController
 import com.onestopmedia.osm.player.OsmPlayerSession
+import kotlinx.coroutines.delay
 import java.net.URLDecoder
 import java.net.URLEncoder
 
@@ -191,13 +199,16 @@ private fun OsmMainShell(
     val config = LocalConfiguration.current
     val isTabletOrWide = config.screenWidthDp >= 600
 
-    val destinations = remember {
-        listOf(
-            OsmNavDestination("home", "首页", Icons.Rounded.Home),
-            OsmNavDestination("library", "媒体库", Icons.Rounded.VideoLibrary),
-            OsmNavDestination("discover", "探索", Icons.Rounded.Explore),
-            OsmNavDestination("profile", "我的", Icons.Rounded.Person),
-        )
+    val canShowDiscoverTab = ui.session?.user?.canDiscover == true
+    val destinations = remember(canShowDiscoverTab) {
+        buildList {
+            add(OsmNavDestination("home", "首页", Icons.Rounded.Home))
+            add(OsmNavDestination("library", "媒体库", Icons.Rounded.VideoLibrary))
+            if (canShowDiscoverTab) {
+                add(OsmNavDestination("discover", "探索", Icons.Rounded.Explore))
+            }
+            add(OsmNavDestination("profile", "我的", Icons.Rounded.Person))
+        }
     }
 
     LaunchedEffect(Unit) {
@@ -208,6 +219,21 @@ private fun OsmMainShell(
 
     fun navigateToItem(itemId: String) {
         navController.navigate("detail/${encodeArg(itemId)}")
+    }
+
+    fun navigateToDiscoveryTitle(item: DiscoveryItem, posterUrl: String? = null) {
+        val token = appState.stashDiscoveryTitle(item, posterUrl)
+        navController.navigate("discovery_title/${encodeArg(token)}")
+    }
+
+    fun navigateToDiscoveryResources(item: DiscoveryItem, season: Int?) {
+        val token = appState.stashDiscoveryTitle(item, null)
+        navController.navigate("discovery_resources/${encodeArg(token)}/${season ?: -1}")
+    }
+
+    fun navigateToDiscoveryPerson(person: DiscoveryPerson) {
+        val token = appState.stashDiscoveryPerson(person)
+        navController.navigate("discovery_person/${encodeArg(token)}")
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -302,7 +328,67 @@ private fun OsmMainShell(
                         DiscoverScreen(
                             appState = appState,
                             onOpenLocalItem = { navigateToItem(it) },
+                            onOpenDiscoveryTitle = { navigateToDiscoveryTitle(it) },
                         )
+                    }
+                    composable(
+                        route = "discovery_title/{token}",
+                        arguments = listOf(navArgument("token") { type = NavType.StringType }),
+                    ) { entry ->
+                        val token = decodeArg(entry.arguments?.getString("token").orEmpty())
+                        val stashed = remember(token) { appState.discoveryTitleByToken(token) }
+                        if (stashed != null) {
+                            DiscoveryTitleScreen(
+                                appState = appState,
+                                item = stashed.first,
+                                overridePosterUrl = stashed.second,
+                                onBack = { navController.popBackStack() },
+                                onOpenLocalItem = { navigateToItem(it) },
+                                onOpenResources = { disc, season -> navigateToDiscoveryResources(disc, season) },
+                                onOpenPerson = { person -> navigateToDiscoveryPerson(person) },
+                            )
+                        } else {
+                            LaunchedEffect(Unit) { navController.popBackStack() }
+                        }
+                    }
+                    composable(
+                        route = "discovery_resources/{token}/{season}",
+                        arguments = listOf(
+                            navArgument("token") { type = NavType.StringType },
+                            navArgument("season") { type = NavType.IntType },
+                        ),
+                    ) { entry ->
+                        val token = decodeArg(entry.arguments?.getString("token").orEmpty())
+                        val rawSeason = entry.arguments?.getInt("season") ?: -1
+                        val stashed = remember(token) { appState.discoveryTitleByToken(token) }
+                        if (stashed != null) {
+                            CloudResourcesScreen(
+                                appState = appState,
+                                item = stashed.first,
+                                season = rawSeason.takeIf { it >= 0 },
+                                onBack = { navController.popBackStack() },
+                            )
+                        } else {
+                            LaunchedEffect(Unit) { navController.popBackStack() }
+                        }
+                    }
+                    composable(
+                        route = "discovery_person/{token}",
+                        arguments = listOf(navArgument("token") { type = NavType.StringType }),
+                    ) { entry ->
+                        val token = decodeArg(entry.arguments?.getString("token").orEmpty())
+                        val person = remember(token) { appState.discoveryPersonByToken(token) }
+                        if (person != null) {
+                            DiscoveryPersonScreen(
+                                appState = appState,
+                                person = person,
+                                onBack = { navController.popBackStack() },
+                                onOpenLocalItem = { navigateToItem(it) },
+                                onOpenDiscoveryTitle = { navigateToDiscoveryTitle(it) },
+                            )
+                        } else {
+                            LaunchedEffect(Unit) { navController.popBackStack() }
+                        }
                     }
                     composable("profile") {
                         ProfileAndManageScreen(
@@ -379,6 +465,7 @@ private fun OsmMainShell(
                             onBack = { navController.popBackStack() },
                             onOpenItem = { navigateToItem(it.id) },
                             onOpenPerson = { pid -> navController.navigate("person/${encodeArg(pid)}") },
+                            onOpenDiscovery = { disc, posterUrl -> navigateToDiscoveryTitle(disc, posterUrl) },
                         )
                     }
                     composable(
@@ -447,7 +534,68 @@ private fun OsmMainShell(
                 appState = appState,
                 onDismiss = { appState.setSearchSheetVisible(false) },
                 onOpenItem = { navigateToItem(it.id) },
+                onOpenLocalItemId = { navigateToItem(it) },
+                onOpenDiscoveryTitle = { navigateToDiscoveryTitle(it) },
             )
+        }
+
+        // Ingest Notice Banner (click to open ingested item or auto-dismiss)
+        val activeIngestNotice = if (ui.activeVideoLaunch == null && ui.activeWebBridge == null) {
+            ui.ingestNotices.firstOrNull()
+        } else {
+            null
+        }
+        activeIngestNotice?.let { notice ->
+            LaunchedEffect(notice.id) {
+                delay(6_000L)
+                appState.dismissIngestNotice(notice.id)
+            }
+            OsmGlassSurface(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 12.dp)
+                    .fillMaxWidth()
+                    .clickable {
+                        appState.dismissIngestNotice(notice.id)
+                        notice.itemId?.let { navigateToItem(it) }
+                    },
+                cornerRadius = 18.dp,
+                tint = if (notice.isFailure) OsmTokens.Crimson else ui.accentColor,
+                strongBorder = true,
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Icon(
+                        imageVector = if (notice.isFailure) Icons.Rounded.ErrorOutline else Icons.Rounded.CheckCircle,
+                        contentDescription = null,
+                        tint = if (notice.isFailure) OsmTokens.Crimson else ui.accentColor,
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            notice.title,
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                            color = OsmTokens.TextPrimary,
+                        )
+                        if (notice.message.isNotBlank()) {
+                            Text(
+                                notice.message,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = OsmTokens.TextSecondary,
+                            )
+                        }
+                    }
+                    IconButton(
+                        onClick = { appState.dismissIngestNotice(notice.id) },
+                        modifier = Modifier.size(28.dp),
+                    ) {
+                        Icon(Icons.Rounded.Close, contentDescription = "关闭通知", tint = OsmTokens.TextSecondary)
+                    }
+                }
+            }
         }
         if (ui.showAccountSwitcher) {
             AccountSwitcherSheet(

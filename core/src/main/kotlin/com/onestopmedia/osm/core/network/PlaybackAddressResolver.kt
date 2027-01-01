@@ -394,11 +394,14 @@ object PlaybackAddressResolver {
         rawPathOrUrl: String?,
         serverEndpoint: String,
         size: String = "w342",
+        maxWidth: Int? = null,
     ): String? {
         val raw = rawPathOrUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         if (serverEndpoint.isBlank()) return null
         val base = OsmUrlNormalizer.normalizeBaseUrl(serverEndpoint)
         if (base.isBlank()) return null
+
+        val maxWidthSuffix = maxWidth?.takeIf { it > 0 }?.let { "&maxWidth=$it" }.orEmpty()
 
         if (raw.startsWith("/api/image_proxy", ignoreCase = true)) {
             return "$base$raw"
@@ -419,13 +422,13 @@ object PlaybackAddressResolver {
         }
 
         if (raw.startsWith("http://", ignoreCase = true) || raw.startsWith("https://", ignoreCase = true)) {
-            return "$base/api/image_proxy?url=${encodeQuery(raw)}"
+            return "$base/api/image_proxy?url=${encodeQuery(raw)}$maxWidthSuffix"
         }
 
         val cleanSize = size.trim().ifEmpty { "w342" }
         val normalizedPath = if (raw.startsWith("/")) raw else "/$raw"
         val tmdbUrl = "https://image.tmdb.org/t/p/$cleanSize$normalizedPath"
-        return "$base/api/image_proxy?url=${encodeQuery(tmdbUrl)}"
+        return "$base/api/image_proxy?url=${encodeQuery(tmdbUrl)}$maxWidthSuffix"
     }
 
     private fun appendTokenIfSameOrigin(url: String, serverEndpoint: String, accessToken: String): String {

@@ -858,12 +858,11 @@ class OsmCoreTests {
 
             val page = api.fetchDiscoveryPage(DiscoveryFilter(kind = DiscoveryKind.Movie), page = 1)
             assertEquals(1, page.items.size)
-            assertEquals("/pB8BM7pdSp6B6Ih7QZ4DrQ3PmJK.jpg", page.items.first().posterUrl)
-            assertEquals("/hZkgoQYus5vegHoetLkCJzb17zJ.jpg", page.items.first().backdropUrl)
+            assertEquals("/pB8BM7pdSp6B6Ih7QZ4DrQ3PmJK.jpg", page.items.first().posterPath)
 
             val series = api.fetchDiscoverySeries("1399")
-            assertEquals("/series.jpg", series.resolvedPosterUrl)
-            assertEquals("/s1.jpg", series.seasons.first().resolvedPosterUrl)
+            assertEquals("/series.jpg", series.posterPath)
+            assertEquals("/s1.jpg", series.seasons.first().posterPath)
         } finally {
             server.shutdown()
         }

@@ -64,7 +64,8 @@ data class OsmUser(
     @SerialName("HasMusicLibrary") val hasMusicLibrary: Boolean = false,
 ) {
     val isAdministrator: Boolean get() = policy?.isAdministrator == true
-    val canDiscover: Boolean get() = isAdministrator || tvPermissions?.canDiscover == true
+    val hasDiscoveryAccess: Boolean get() = tvPermissions?.canDiscover == true
+    val canDiscover: Boolean get() = isAdministrator || hasDiscoveryAccess
     val canRefreshMetadata: Boolean get() = isAdministrator || tvPermissions?.canRefreshMetadata == true
     val canDeleteMedia: Boolean get() = isAdministrator || policy?.enableContentDeletion == true || tvPermissions?.canDeleteMedia == true
 }

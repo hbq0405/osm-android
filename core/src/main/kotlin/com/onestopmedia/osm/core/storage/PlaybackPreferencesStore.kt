@@ -3,6 +3,7 @@ package com.onestopmedia.osm.core.storage
 import android.content.Context
 import com.onestopmedia.osm.core.model.DanmakuSettings
 import com.onestopmedia.osm.core.model.DanmakuSwitch
+import com.onestopmedia.osm.core.model.IngestState
 import com.onestopmedia.osm.core.model.OsmClientPreferences
 import com.onestopmedia.osm.core.model.OsmPreferenceScope
 import com.onestopmedia.osm.core.model.SkipMode
@@ -204,6 +205,17 @@ class PlaybackPreferencesStore(
         } else {
             storage.putString(scopedKey(scope, "unsent_stops"), json.encodeToString(stops))
         }
+    }
+
+    // ==================== Ingest Monitor State (Per-Account) ====================
+
+    fun ingestState(scope: OsmPreferenceScope): IngestState {
+        val raw = storage.getString(scopedKey(scope, "ingest_state")) ?: return IngestState()
+        return runCatching { json.decodeFromString<IngestState>(raw) }.getOrDefault(IngestState())
+    }
+
+    fun setIngestState(scope: OsmPreferenceScope, state: IngestState) {
+        storage.putString(scopedKey(scope, "ingest_state"), json.encodeToString(state))
     }
 
     // ==================== App Update Ignored Version (Device-Wide) ====================

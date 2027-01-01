@@ -11,6 +11,7 @@ import com.onestopmedia.osm.core.model.*
 import com.onestopmedia.osm.core.network.HomeEventsStream
 import com.onestopmedia.osm.core.network.OsmApiClient
 import com.onestopmedia.osm.core.network.OsmHomeEvent
+import com.onestopmedia.osm.core.network.PlaybackAddressResolver
 import com.onestopmedia.osm.core.storage.EncryptedPrefsStorage
 import com.onestopmedia.osm.core.storage.PlaybackPreferencesStore
 import com.onestopmedia.osm.core.storage.SecureSessionStore
@@ -109,6 +110,9 @@ data class AppUiState(
     val pureBlackMode: Boolean = false,
     val homeRefreshRevision: Long = 0L,
     val userStateRevision: Long = 0L,
+    val discoveryStates: Map<String, DiscoveryState> = emptyMap(),
+    val discoveryRevision: Long = 0L,
+    val ingestNotices: List<IngestNotice> = emptyList(),
     val actionNotice: String? = null,
     val authError: String? = null,
     val activeVideoLaunch: VideoPlaybackLaunch? = null,
@@ -162,7 +166,9 @@ class OsmAppState(
     private var updateCheckJob: Job? = null
     private var updateDownloadJob: Job? = null
     private var startupUpdateChecked: Boolean = false
-    private var ingestCursor: String? = null
+    private var ingestState: IngestState = IngestState()
+    private val discoveryTitleStash = LinkedHashMap<String, Pair<DiscoveryItem, String?>>()
+    private val discoveryPersonStash = LinkedHashMap<String, DiscoveryPerson>()
     /** In-memory password for the current non-private login session (never persisted unless explicitly opted in). */
     private var inMemorySessionPassword: String? = null
 
@@ -441,7 +447,9 @@ class OsmAppState(
     ) {
         sseJob?.cancel()
         ingestJob?.cancel()
-        ingestCursor = null
+        ingestState = prefsStore.ingestState(session.scope)
+        discoveryTitleStash.clear()
+        discoveryPersonStash.clear()
         musicController.stopAndClear()
         homeFeed.resetForSession(session.id)
 
@@ -478,6 +486,8 @@ class OsmAppState(
                 addAccountInitialUsername = null,
                 activeWebBridge = null,
                 activeVideoLaunch = null,
+                discoveryStates = emptyMap(),
+                ingestNotices = emptyList(),
                 homeRefreshRevision = it.homeRefreshRevision + 1,
             )
         }
@@ -493,6 +503,9 @@ class OsmAppState(
         inMemorySessionPassword = null
         sseJob?.cancel()
         ingestJob?.cancel()
+        ingestState = IngestState()
+        discoveryTitleStash.clear()
+        discoveryPersonStash.clear()
         musicController.stopAndClear()
         homeFeed.clear()
         coroutineScope.launch {
@@ -511,6 +524,8 @@ class OsmAppState(
                 activeVideoLaunch = null,
                 activeWebBridge = null,
                 showAccountSwitcher = false,
+                discoveryStates = emptyMap(),
+                ingestNotices = emptyList(),
                 addAccountInitialServer = current.account.serverEntry,
                 addAccountInitialUsername = current.account.username,
             )
@@ -629,25 +644,185 @@ class OsmAppState(
         }
     }
 
-    private fun startIngestMonitor(session: ActiveSession) {
+    private fun startIngestMonitor(session: ActiveSession, initialDelayMs: Long = 0L) {
         ingestJob?.cancel()
         ingestJob = coroutineScope.launch {
-            while (isActive) {
-                val res = runCatching { session.api.fetchIngestUpdates(ingestCursor) }.getOrNull()
-                if (res != null && _uiState.value.session?.id == session.id) {
-                    val hadCursor = ingestCursor != null
-                    ingestCursor = res.cursor ?: ingestCursor
-                    if (hadCursor && res.items.isNotEmpty()) {
-                        val first = res.items.first()
-                        val title = listOfNotNull(first.seriesName, first.name).joinToString(" · ")
-                        showNotice("新入库：$title")
-                        _uiState.update { it.copy(homeRefreshRevision = it.homeRefreshRevision + 1) }
-                    }
+            var nextDelayMs = initialDelayMs
+            while (isActive && _uiState.value.session?.id == session.id) {
+                if (nextDelayMs > 0L) delay(nextDelayMs)
+                if (_uiState.value.session?.id != session.id) break
+
+                checkTrackedAcquireRuns(session)
+                if (_uiState.value.session?.id != session.id) break
+
+                checkGlobalIngestUpdates(session)
+                if (_uiState.value.session?.id != session.id) break
+
+                val now = System.currentTimeMillis()
+                nextDelayMs = when {
+                    ingestState.runs.any { now - it.startedEpochMs < 600_000L } -> 15_000L
+                    ingestState.runs.isNotEmpty() -> 60_000L
+                    else -> 30_000L
                 }
-                delay(30_000L)
             }
         }
     }
+
+    private suspend fun checkTrackedAcquireRuns(session: ActiveSession) {
+        val runsSnapshot = ingestState.runs.toList()
+        for (run in runsSnapshot) {
+            if (_uiState.value.session?.id != session.id) return
+            if (run.isExpired()) {
+                ingestState = ingestState.copy(runs = ingestState.runs.filterNot { it.id == run.id })
+                prefsStore.setIngestState(session.scope, ingestState)
+                continue
+            }
+            val status = runCatching { session.api.fetchAcquireStatus(run.id) }.getOrNull() ?: return
+            if (_uiState.value.session?.id != session.id) return
+
+            val (fresh, updatedState) = ingestState.unseen(status.ingested)
+            ingestState = if (status.isFinished) {
+                updatedState.copy(runs = updatedState.runs.filterNot { it.id == run.id })
+            } else {
+                updatedState
+            }
+            if (!status.isFinished && fresh.isEmpty()) continue
+            prefsStore.setIngestState(session.scope, ingestState)
+
+            if (fresh.isNotEmpty()) {
+                val notices = IngestNotice.notices(fresh)
+                _uiState.update { st ->
+                    st.copy(
+                        ingestNotices = st.ingestNotices + notices,
+                        homeRefreshRevision = st.homeRefreshRevision + 1,
+                    )
+                }
+            }
+            if (status.ingested.isNotEmpty()) {
+                didIngestRun(session, run, status.ingested)
+            }
+            if (status.isFinished && status.isFailed) {
+                val reason = if (status.error.isBlank()) run.title else "${run.title}：${status.error}"
+                val failNotice = IngestNotice(title = "资源获取失败", message = reason, isFailure = true)
+                _uiState.update { it.copy(ingestNotices = it.ingestNotices + failNotice) }
+            }
+        }
+    }
+
+    private suspend fun checkGlobalIngestUpdates(session: ActiveSession) {
+        val hadCursor = ingestState.cursor != null
+        val res = runCatching { session.api.fetchIngestUpdates(ingestState.cursor) }.getOrNull() ?: return
+        if (_uiState.value.session?.id != session.id) return
+        val nextCursor = res.cursor.ifBlank { ingestState.cursor }
+        val (fresh, updatedState) = ingestState.unseen(res.items)
+        ingestState = updatedState.copy(cursor = nextCursor)
+        prefsStore.setIngestState(session.scope, ingestState)
+        if (hadCursor && fresh.isNotEmpty()) {
+            val notices = IngestNotice.notices(fresh)
+            _uiState.update { st ->
+                st.copy(
+                    ingestNotices = st.ingestNotices + notices,
+                    homeRefreshRevision = st.homeRefreshRevision + 1,
+                )
+            }
+        }
+    }
+
+    private fun didIngestRun(session: ActiveSession, run: AcquireRun, updates: List<IngestUpdate>) {
+        val first = updates.firstOrNull() ?: return
+        coroutineScope.launch {
+            val resolvedItemId = if (first.seriesName.isEmpty()) {
+                first.itemId
+            } else {
+                runCatching { session.api.fetchItemDetail(first.itemId).seriesId }.getOrNull()
+            }
+            if (_uiState.value.session?.id != session.id) return@launch
+            _uiState.update { st ->
+                val prev = st.discoveryStates[run.itemId] ?: DiscoveryState()
+                val next = prev.copy(
+                    isInLibrary = true,
+                    mediaItemId = resolvedItemId?.takeIf { it.isNotBlank() } ?: prev.mediaItemId,
+                )
+                st.copy(
+                    discoveryStates = st.discoveryStates + (run.itemId to next),
+                    discoveryRevision = st.discoveryRevision + 1,
+                )
+            }
+        }
+    }
+
+    // ==================== Discovery State Overlay & Navigation Stash ====================
+
+    fun displayedDiscovery(item: DiscoveryItem): DiscoveryItem {
+        val override = _uiState.value.discoveryStates[item.id] ?: return item
+        return item.copy(state = override)
+    }
+
+    /** Fresh items from server already carry the latest state; clear any stale overlay for them. */
+    fun didLoadDiscovery(items: List<DiscoveryItem>) {
+        if (items.isEmpty()) return
+        val ids = items.mapTo(HashSet()) { it.id }
+        _uiState.update { st ->
+            if (st.discoveryStates.keys.none { it in ids }) st
+            else st.copy(discoveryStates = st.discoveryStates - ids)
+        }
+    }
+
+    fun didSubscribeDiscovery(item: DiscoveryItem) {
+        _uiState.update { st ->
+            val current = (st.discoveryStates[item.id] ?: item.state).copy(status = SubscriptionStatus.WANTED)
+            st.copy(discoveryStates = st.discoveryStates + (item.id to current))
+        }
+    }
+
+    fun trackAcquireRun(runId: Int, item: DiscoveryItem) {
+        val session = _uiState.value.session ?: return
+        if (runId <= 0) return
+        val run = AcquireRun.forItem(id = runId, item = item)
+        ingestState = ingestState.copy(runs = ingestState.runs.filterNot { it.id == runId } + run)
+        prefsStore.setIngestState(session.scope, ingestState)
+        startIngestMonitor(session, initialDelayMs = 5_000L)
+    }
+
+    fun dismissIngestNotice(noticeId: String) {
+        _uiState.update { st ->
+            st.copy(ingestNotices = st.ingestNotices.filterNot { it.id == noticeId })
+        }
+    }
+
+    fun discoveryImageUrl(path: String?, tmdbSize: String = "w342", maxWidth: Int = 360): String? {
+        val endpoint = _uiState.value.session?.resolvedEndpoint ?: return null
+        return PlaybackAddressResolver.discoveryImageUrl(
+            rawPathOrUrl = path,
+            serverEndpoint = endpoint,
+            size = tmdbSize,
+            maxWidth = maxWidth,
+        )
+    }
+
+    fun stashDiscoveryTitle(item: DiscoveryItem, posterUrl: String? = null): String {
+        val token = UUID.randomUUID().toString()
+        discoveryTitleStash[token] = item to posterUrl
+        if (discoveryTitleStash.size > 40) {
+            val oldest = discoveryTitleStash.keys.firstOrNull()
+            if (oldest != null) discoveryTitleStash.remove(oldest)
+        }
+        return token
+    }
+
+    fun discoveryTitleByToken(token: String): Pair<DiscoveryItem, String?>? = discoveryTitleStash[token]
+
+    fun stashDiscoveryPerson(person: DiscoveryPerson): String {
+        val token = UUID.randomUUID().toString()
+        discoveryPersonStash[token] = person
+        if (discoveryPersonStash.size > 40) {
+            val oldest = discoveryPersonStash.keys.firstOrNull()
+            if (oldest != null) discoveryPersonStash.remove(oldest)
+        }
+        return token
+    }
+
+    fun discoveryPersonByToken(token: String): DiscoveryPerson? = discoveryPersonStash[token]
 
     // ==================== Navigation & UI Triggers ====================
 

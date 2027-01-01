@@ -46,6 +46,7 @@ fun MediaDetailScreen(
     onBack: () -> Unit,
     onOpenItem: (MediaItem) -> Unit,
     onOpenPerson: (String) -> Unit,
+    onOpenDiscovery: ((DiscoveryItem, String?) -> Unit)? = null,
 ) {
     val ui by appState.uiState.collectAsState()
     val session = ui.session ?: return
@@ -332,6 +333,27 @@ fun MediaDetailScreen(
                         contentDescription = "标记已看",
                         tint = if (isPlayed) accent else OsmTokens.TextPrimary,
                     )
+                }
+                val discoveryItem = remember(detail) { DiscoveryItem.fromMediaItem(detail) }
+                if (session.user.hasDiscoveryAccess && discoveryItem != null && onOpenDiscovery != null) {
+                    FilledTonalIconButton(
+                        onClick = {
+                            val poster = PlaybackAddressResolver.itemImageUrl(
+                                item = detail,
+                                serverEndpoint = session.resolvedEndpoint,
+                                accessToken = session.accessToken,
+                                maxWidth = 360,
+                            )
+                            onOpenDiscovery(discoveryItem, poster)
+                        },
+                        modifier = Modifier.size(48.dp),
+                    ) {
+                        Icon(
+                            Icons.Rounded.CloudDownload,
+                            contentDescription = "订阅与找资源",
+                            tint = OsmTokens.TextPrimary,
+                        )
+                    }
                 }
             }
         }

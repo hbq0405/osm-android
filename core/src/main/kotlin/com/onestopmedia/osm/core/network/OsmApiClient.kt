@@ -794,89 +794,91 @@ class OsmApiClient(
 
     // ==================== Discovery, Cloud Resources & Admin ====================
 
-    suspend fun fetchDiscoveryOptions(kind: DiscoveryKind): DiscoveryOptions =
-        requestJson("GET", "/api/tv/discover/options", listOf("media_type" to kind.rawValue))
+    suspend fun fetchDiscoveryOptions(kind: DiscoveryKind): DiscoveryOptions {
+        val raw = sendRaw("GET", "$DISCOVER_PATH/options", listOf("media_type" to kind.rawValue), null, true)
+        return DiscoveryOptions.fromJson(parseJsonObject(raw))
+    }
 
     suspend fun fetchDiscoveryPage(filter: DiscoveryFilter, page: Int): DiscoveryPage {
-        val payload = buildJsonObject {
-            put("page", page)
-            if (filter.genre.isNotBlank()) put("genre", filter.genre)
-            if (filter.region.isNotBlank()) put("region", filter.region)
-            if (filter.year.isNotBlank()) put("year", filter.year)
-            if (filter.sort.isNotBlank()) put("sort", filter.sort)
-            if (filter.provider.isNotBlank()) put("provider", filter.provider)
-        }
-        val raw = sendRaw("POST", "/api/tv/discover/query/${filter.kind.rawValue}", emptyList(), payload.toString(), true)
-        return parseDiscoveryPage(raw.decodeToString(), filter.kind, page)
+        val raw = sendRaw(
+            method = "POST",
+            path = "$DISCOVER_PATH/query/${filter.kind.rawValue}",
+            query = emptyList(),
+            bodyJson = filter.payload(page).toString(),
+            authenticated = true,
+        )
+        return DiscoveryPage.fromJson(parseJsonObject(raw), filter.kind)
     }
 
-    suspend fun searchDiscovery(term: String, moviePage: Int = 1, seriesPage: Int = 1): List<DiscoveryItem> {
+    /** Dual-stream search continuing the movie and series pages of [continuing]. */
+    suspend fun searchDiscovery(term: String, continuing: DiscoverySearch = DiscoverySearch()): DiscoverySearch {
         val payload = buildJsonObject {
             put("query", term)
-            put("movie_page", moviePage)
-            put("series_page", seriesPage)
+            put("movie_page", continuing.nextPage(DiscoveryKind.Movie))
+            put("series_page", continuing.nextPage(DiscoveryKind.Series))
         }
-        val raw = sendRaw("POST", "/api/tv/discover/search", emptyList(), payload.toString(), true)
-        val root = runCatching { json.parseToJsonElement(raw.decodeToString()).jsonObject }.getOrNull()
-            ?: return emptyList()
-        val movies = root["movies"]?.jsonObject?.get("results")?.jsonArray
-            ?: root["movie"]?.jsonArray ?: JsonArray(emptyList())
-        val series = root["series"]?.jsonObject?.get("results")?.jsonArray
-            ?: root["tv"]?.jsonArray ?: JsonArray(emptyList())
-        return parseDiscoveryArray(movies, DiscoveryKind.Movie) + parseDiscoveryArray(series, DiscoveryKind.Series)
+        val raw = sendRaw("POST", "$DISCOVER_PATH/search", emptyList(), payload.toString(), true)
+        return continuing.accepting(parseJsonObject(raw))
     }
 
-    suspend fun fetchDiscoverySeries(tmdbId: String): DiscoverySeries =
-        requestJson("GET", "/api/tv/discover/series/${encodePathSegment(tmdbId)}")
-
-    suspend fun fetchDiscoveryCredits(item: DiscoveryItem): DiscoveryCredits =
-        requestJson("GET", "/api/tv/discover/media/${item.discoveryKind.rawValue}/${encodePathSegment(item.tmdbId)}/credits")
-
-    suspend fun subscribe(item: DiscoveryItem, season: DiscoverySeason? = null) {
-        val payload = buildJsonObject {
-            put("tmdb_id", item.tmdbId)
-            put("media_type", item.discoveryKind.rawValue)
-            put("title", item.title)
-            if (season != null) put("season", season.seasonNumber)
-        }
-        requestNoContent("POST", "/api/tv/discover/subscribe", payload.toString())
+    suspend fun fetchDiscoverySeries(tmdbId: String): DiscoverySeries {
+        val raw = sendRaw("GET", "$DISCOVER_PATH/series/${encodePathSegment(tmdbId)}", emptyList(), null, true)
+        return DiscoverySeries.fromJson(parseJsonObject(raw))
     }
 
-    suspend fun fetchCloudResources(source: ResourceSource, item: DiscoveryItem, season: Int? = null): List<CloudResource> {
-        val query = mutableListOf(
-            "tmdb_id" to item.tmdbId,
-            "media_type" to item.discoveryKind.rawValue,
-            "title" to item.title,
+    suspend fun fetchDiscoveryCredits(item: DiscoveryItem): DiscoveryCredits {
+        val raw = sendRaw(
+            method = "GET",
+            path = "$DISCOVER_PATH/media/${item.kind.rawValue}/${encodePathSegment(item.tmdbId)}/credits",
+            query = emptyList(),
+            bodyJson = null,
+            authenticated = true,
         )
-        if (season != null) query += "season" to season.toString()
-        val raw = sendRaw("GET", source.path, query, null, true)
-        return parseCloudResources(raw.decodeToString(), source)
+        return DiscoveryCredits.fromJson(parseJsonObject(raw))
     }
 
-    suspend fun acquireCloudResource(
+    suspend fun fetchDiscoveryWorks(personId: String): DiscoveryPersonWorks {
+        val raw = sendRaw(
+            method = "GET",
+            path = "$DISCOVER_PATH/person/${encodePathSegment(personId)}/credits",
+            query = emptyList(),
+            bodyJson = null,
+            authenticated = true,
+        )
+        return DiscoveryPersonWorks.fromJson(parseJsonObject(raw))
+    }
+
+    /** Subscribes to a movie, or to one season of a series. */
+    suspend fun subscribe(item: DiscoveryItem, season: DiscoverySeason? = null) {
+        requestNoContent("POST", "$DISCOVER_PATH/subscribe", item.subscriptionPayload(season).toString())
+    }
+
+    suspend fun fetchResources(
+        source: ResourceSource,
+        item: DiscoveryItem,
+        season: Int? = null,
+    ): ResourceResults {
+        val raw = sendRaw("GET", source.path, source.query(item, season), null, true)
+        return ResourceResults.fromJson(parseJsonObject(raw), source, season)
+    }
+
+    /** Instructs the server to acquire a resource from one of the 4 discovery sources. */
+    suspend fun acquireResource(
         resource: CloudResource,
         item: DiscoveryItem,
         season: Int? = null,
     ): AcquisitionResponse {
-        val path = when (resource.source) {
-            ResourceSource.CloudPan.rawValue -> "/api/tv/discover/cloud-resources/acquire"
-            ResourceSource.Pt.rawValue -> "/api/tv/discover/pt-resources/acquire"
-            else -> "/api/tv/discover/shared-resources/acquire"
-        }
-        val payload = buildJsonObject {
-            put("tmdb_id", item.tmdbId)
-            put("media_type", item.discoveryKind.rawValue)
-            put("title", item.title)
-            put("resource_id", resource.id)
-            if (resource.shareUrl.isNotBlank()) put("share_url", resource.shareUrl)
-            if (resource.pickCode.isNotBlank()) put("pick_code", resource.pickCode)
-            if (season != null) put("season", season)
-        }
-        return requestJson("POST", path, bodyJson = payload.toString())
+        val req = resource.acquisition(item, season)
+        return requestJson(
+            method = "POST",
+            path = req.path,
+            query = req.query,
+            bodyJson = req.body.toString(),
+        )
     }
 
     suspend fun fetchAcquireStatus(runId: Int): AcquireStatus =
-        requestJson("GET", "/api/tv/discover/acquire-status/$runId")
+        requestJson("GET", "$DISCOVER_PATH/acquire-status/$runId")
 
     suspend fun fetchIngestUpdates(afterCursor: String?): IngestUpdates {
         val query = if (!afterCursor.isNullOrBlank()) listOf("After" to afterCursor) else emptyList()
@@ -1040,76 +1042,13 @@ class OsmApiClient(
 
     private class RedirectInterceptException(val location: String) : Exception()
 
-    private fun parseDiscoveryPage(raw: String, kind: DiscoveryKind, page: Int): DiscoveryPage {
-        val root = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull()
-            ?: return DiscoveryPage(emptyList(), page, page)
-        val arr = root["results"]?.jsonArray ?: root["items"]?.jsonArray ?: JsonArray(emptyList())
-        val totalPages = root["total_pages"]?.jsonPrimitive?.intOrNull ?: page
-        return DiscoveryPage(parseDiscoveryArray(arr, kind), page, maxOf(page, totalPages))
-    }
-
-    private fun parseDiscoveryArray(arr: JsonArray, fallbackKind: DiscoveryKind): List<DiscoveryItem> =
-        arr.mapNotNull { el ->
-            val obj = el as? JsonObject ?: return@mapNotNull null
-            val tmdbId = obj["tmdb_id"]?.jsonPrimitive?.contentOrNull
-                ?: obj["id"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-            DiscoveryItem(
-                tmdbId = tmdbId,
-                kind = obj["media_type"]?.jsonPrimitive?.contentOrNull ?: fallbackKind.rawValue,
-                title = obj["title"]?.jsonPrimitive?.contentOrNull
-                    ?: obj["name"]?.jsonPrimitive?.contentOrNull ?: "",
-                originalTitle = obj["original_title"]?.jsonPrimitive?.contentOrNull
-                    ?: obj["original_name"]?.jsonPrimitive?.contentOrNull,
-                overview = obj["overview"]?.jsonPrimitive?.contentOrNull,
-                posterUrl = obj["poster_url"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
-                    ?: obj["poster_path"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() },
-                backdropUrl = obj["backdrop_url"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
-                    ?: obj["backdrop_path"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() },
-                year = obj["year"]?.jsonPrimitive?.contentOrNull
-                    ?: obj["release_date"]?.jsonPrimitive?.contentOrNull?.take(4)
-                    ?: obj["first_air_date"]?.jsonPrimitive?.contentOrNull?.take(4),
-                rating = obj["rating"]?.jsonPrimitive?.doubleOrNull
-                    ?: obj["vote_average"]?.jsonPrimitive?.doubleOrNull,
-                inLibrary = obj["in_library"]?.jsonPrimitive?.booleanOrNull ?: false,
-                localItemId = obj["local_item_id"]?.jsonPrimitive?.contentOrNull
-                    ?: obj["item_id"]?.jsonPrimitive?.contentOrNull,
-                subscribed = obj["subscribed"]?.jsonPrimitive?.booleanOrNull ?: false,
-            )
-        }
-
-    private fun parseCloudResources(raw: String, source: ResourceSource): List<CloudResource> {
-        val el = runCatching { json.parseToJsonElement(raw) }.getOrNull() ?: return emptyList()
-        val arr = when (el) {
-            is JsonArray -> el
-            is JsonObject -> el["items"]?.jsonArray ?: el["results"]?.jsonArray ?: el["resources"]?.jsonArray
-                ?: JsonArray(emptyList())
-            else -> JsonArray(emptyList())
-        }
-        return arr.mapIndexedNotNull { idx, item ->
-            val obj = item as? JsonObject ?: return@mapIndexedNotNull null
-            CloudResource(
-                id = obj["id"]?.jsonPrimitive?.contentOrNull
-                    ?: obj["resource_id"]?.jsonPrimitive?.contentOrNull ?: "${source.rawValue}-$idx",
-                source = source.rawValue,
-                title = obj["title"]?.jsonPrimitive?.contentOrNull
-                    ?: obj["name"]?.jsonPrimitive?.contentOrNull ?: "未命名资源",
-                sizeText = obj["size_text"]?.jsonPrimitive?.contentOrNull
-                    ?: obj["size"]?.jsonPrimitive?.contentOrNull ?: "",
-                resolution = obj["resolution"]?.jsonPrimitive?.contentOrNull
-                    ?: obj["quality"]?.jsonPrimitive?.contentOrNull ?: "",
-                shareUrl = obj["share_url"]?.jsonPrimitive?.contentOrNull
-                    ?: obj["url"]?.jsonPrimitive?.contentOrNull ?: "",
-                pickCode = obj["pick_code"]?.jsonPrimitive?.contentOrNull ?: "",
-                seeders = obj["seeders"]?.jsonPrimitive?.intOrNull ?: 0,
-                isFree = obj["is_free"]?.jsonPrimitive?.booleanOrNull ?: false,
-                isRecommended = obj["passed"]?.jsonPrimitive?.booleanOrNull ?: true,
-                extraJson = obj.toString(),
-            )
-        }
-    }
+    private fun parseJsonObject(bytes: ByteArray): JsonObject =
+        runCatching { json.parseToJsonElement(bytes.decodeToString()).jsonObject }
+            .getOrElse { throw OsmApiException.DecodingError(it.message ?: "JSON 对象解析异常") }
 
     companion object {
         private const val CLIENT_PREFERENCES_PATH = "/api/tv/Users/Me/ClientPreferences"
+        private const val DISCOVER_PATH = "/api/tv/discover"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
         fun numericLibraryId(rawLibraryId: String): Int? =
